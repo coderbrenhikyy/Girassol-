@@ -13,6 +13,15 @@ inline float sstep(float a, float b, float x) { const float t = std::clamp((x - 
 inline float mixf(float a, float b, float t) { return a + (b - a) * t; }
 inline std::uint32_t h32(std::uint32_t x) { x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16; return x; }
 inline float spow(float x, float e) { return std::pow(std::max(x, 0.0f), e); }
+float vhash(int x, int y) { std::uint32_t h = static_cast<std::uint32_t>(x) * 374761393U + static_cast<std::uint32_t>(y) * 668265263U; h = (h ^ (h >> 13)) * 1274126177U; return static_cast<float>((h ^ (h >> 16)) & 0xFFFFU) / 65535.0f; }
+float vnoise(float x, float y) {
+    const int xi = static_cast<int>(std::floor(x)), yi = static_cast<int>(std::floor(y));
+    const float fx = x - static_cast<float>(xi), fy = y - static_cast<float>(yi);
+    const float sx = fx * fx * (3 - 2 * fx), sy = fy * fy * (3 - 2 * fy);
+    const float a = vhash(xi, yi), b = vhash(xi + 1, yi), c = vhash(xi, yi + 1), d = vhash(xi + 1, yi + 1);
+    return (a + (b - a) * sx) + ((c + (d - c) * sx) - (a + (b - a) * sx)) * sy;
+}
+float cloudFbm(float x, float y) { float s = 0, a = 0.5f; for (int i = 0; i < 5; ++i) { s += a * vnoise(x, y); x = x * 2.02f + 13.1f; y = y * 2.02f + 7.7f; a *= 0.5f; } return s / 0.96875f; }
 }
 
 SunState sunForHour(double hour, double dayOfYear, double latitudeDeg, float cloudCover) {
@@ -68,7 +77,7 @@ SkySample skyRadiance(Vec3f d, const SunState& sun, float cloudCover, float humi
     const SkySample hz = skyHorizon(sun, cc, humidity);
     const float grey = mixf(0.02f, 0.55f, dayF);
     float zr = mixf(0.004f, 0.09f, dayF), zg = mixf(0.008f, 0.27f, dayF), zb = mixf(0.024f, 0.78f, dayF);
-    zr = mixf(zr, grey, cc * 0.9f); zg = mixf(zg, grey, cc * 0.9f); zb = mixf(zb, grey * 1.04f, cc * 0.9f);
+    zr = mixf(zr, grey, cc * 0.45f); zg = mixf(zg, grey, cc * 0.45f); zb = mixf(zb, grey * 1.04f, cc * 0.45f);   // o resto da cobertura vem da camada de nuvens abaixo
     const float t = std::clamp(d.y, 0.0f, 1.0f);
     const float k = std::pow(t, 0.45f);
     SkySample c{mixf(hz.r, zr, k), mixf(hz.g, zg, k), mixf(hz.b, zb, k)};
@@ -78,7 +87,7 @@ SkySample skyRadiance(Vec3f d, const SunState& sun, float cloudCover, float humi
     c.r += 0.55f * warmSide; c.g += 0.22f * warmSide; c.b += 0.05f * warmSide;
     const float vis = (1.0f - 0.92f * cc) * sstep(-0.06f, 0.02f, el);
     if (vis > 0.0f) {
-        const float disc = spow(cosS, 2000.0f) * 14.0f + spow(cosS, 60.0f) * 0.6f + spow(cosS, 6.0f) * 0.06f;
+        const float disc = spow(cosS, 2000.0f) * 3.5f + spow(cosS, 60.0f) * 0.35f + spow(cosS, 6.0f) * 0.06f;
         c.r += disc * vis * sun.r; c.g += disc * vis * std::min(sun.g + 0.04f, 1.0f); c.b += disc * vis * std::min(sun.b + 0.08f, 1.0f);
     }
     const float nightF = 1.0f - sstep(-0.18f, 0.02f, el);
@@ -88,10 +97,26 @@ SkySample skyRadiance(Vec3f d, const SunState& sun, float cloudCover, float humi
         const auto qx = static_cast<std::int32_t>(std::floor(d.x * 90.0f)), qy = static_cast<std::int32_t>(std::floor(d.y * 90.0f)),
                    qz = static_cast<std::int32_t>(std::floor(d.z * 90.0f));
         const std::uint32_t hh = h32(static_cast<std::uint32_t>(qx) * 73856093U ^ static_cast<std::uint32_t>(qy) * 19349663U ^ static_cast<std::uint32_t>(qz) * 83492791U);
-        if ((hh & 0x3FFU) == 0U && d.y > 0.02f) {
+        if ((hh & 0xFFU) == 0U && d.y > 0.02f) {
             const float m = 0.25f + 0.75f * static_cast<float>((hh >> 10) & 0xFFU) / 255.0f;
-            const float s = nightF * (1.0f - cc) * m * 0.9f;
+            const float s = nightF * (1.0f - cc) * m * 0.3f;   // estrelas tênues: um texel do cubemap ocupa vários pixels
             c.r += s; c.g += s; c.b += s * 1.05f;
+        }
+    }
+    // camada de nuvens cúmulos: fBm projetado num plano a ~2 km, cobertura = cloudCover, iluminada pelo sol
+    if (d.y > 0.0f && cc > 0.02f) {
+        const float k2 = 1.0f / (d.y + 0.06f);
+        const float u = d.x * k2 * 1.6f + 31.0f, w = d.z * k2 * 1.6f + 17.0f;
+        const float n = cloudFbm(u, w);
+        const float cover = 0.25f + 0.65f * cc;                      // fração do céu coberta
+        const float dens = sstep(1.0f - cover - 0.12f, 1.0f - cover + 0.18f, n) * sstep(0.0f, 0.18f, d.y);
+        if (dens > 0.0f) {
+            const float lit = mixf(0.015f, 0.95f, dayF) * (1.0f - 0.55f * cc);                 // nuvens densas escurecem
+            const float silver = spow(cosS, 8.0f) * 0.8f * dayF * (1.0f - cc);                 // borda prateada perto do sol
+            const float base = lit * (0.72f + 0.28f * n) + silver;
+            const float wr = 1.0f + 0.25f * twi * dayF, wg = 1.0f - 0.05f * twi * dayF, wb = 1.0f - 0.25f * twi * dayF;   // crepúsculo dourado
+            const float a = std::clamp(dens * (0.75f + 0.25f * cc), 0.0f, 1.0f);
+            c = {mixf(c.r, base * wr, a), mixf(c.g, base * wg, a), mixf(c.b, base * wb * 1.03f, a)};
         }
     }
     if (d.y < 0.0f) {                      // abaixo do horizonte: solo difuso escuro

@@ -17,6 +17,8 @@
 #include <filament/IndexBuffer.h>
 #include <filament/IndirectLight.h>
 #include <filament/Texture.h>
+#include <filament/TextureSampler.h>
+#include "girassol/proctex.hpp"
 #include <backend/PixelBufferDescriptor.h>
 #include <geometry/SurfaceOrientation.h>
 #include <math/quat.h>
@@ -156,6 +158,7 @@ public:
                     propInstance_->setParameter("grain", 1.0f);
                     propInstance_->setParameter("snowY", 1.0e9f);
                     propInstance_->setParameter("mode", 0.0f);
+                    bindProceduralTextures();
                 }
             }
             const auto wblob = readAll(materialDir_ + "/water.filamat");
@@ -191,7 +194,7 @@ public:
         dr.maxScale = {1.0f, 1.0f};
         dr.quality = p.upscaler == Upscaler::GsrTemporal ? QualityLevel::HIGH : QualityLevel::MEDIUM;   // FSR1 em HIGH+
         view_->setDynamicResolutionOptions(dr);
-        View::BloomOptions bloom; bloom.enabled = p.bloom > 0.01; bloom.strength = static_cast<float>(0.12 * p.bloom); bloom.threshold = true;
+        View::BloomOptions bloom; bloom.enabled = p.bloom > 0.01; bloom.strength = static_cast<float>(0.06 * p.bloom); bloom.threshold = true; bloom.highlight = 120.0f;
         if (dbg() & 16) bloom.enabled = false;
         view_->setBloomOptions(bloom);
         View::MultiSampleAntiAliasingOptions msaa; msaa.enabled = p.msaa > 1; msaa.sampleCount = static_cast<uint8_t>(std::clamp(p.msaa, 1, 8));
@@ -246,6 +249,7 @@ public:
         updateAtmosphere(f, sun);
         const float tsec = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0_).count();
         if (waterInstance_) waterInstance_->setParameter("time", tsec);
+        if (instance_ && rockA_) instance_->setParameter("timeSec", tsec);
         if (instance_) { instance_->setParameter("wetness", std::clamp(f.precipitation / 5.0f, 0.0f, 1.0f)); instance_->setParameter("snowY", f.snowLine * 0.004f); }
         camera_->lookAt({f.cameraX, f.cameraZ, f.cameraY}, {f.targetX, f.targetZ, f.targetY}, {0, 1, 0});
         if (renderer_->beginFrame(swap_)) {
@@ -277,6 +281,7 @@ public:
         if (propInstance_) { engine_->destroy(propInstance_); propInstance_ = nullptr; }
         if (instance_) engine_->destroy(instance_);
         if (material_) engine_->destroy(material_);
+        destroyProceduralTextures();   // depois das instâncias que as referenciam
         if (grading_) engine_->destroy(grading_);
         if (!sun_.isNull()) { engine_->destroy(sun_); em.destroy(sun_); sun_ = {}; }
         destroySky();
@@ -921,6 +926,40 @@ private:
         camera_->setExposure(16.0f, 1.0f / 125.0f, 200.0f * (1.0f + 3.0f * night));
     }
 
+    /// RGBA8 com cadeia de mips gerada pela GPU (RGBA8 é renderável em qualquer GLES 3.0/Vulkan) — com GEN_MIPMAPPABLE.
+    static Texture* uploadRgba8(Engine& e, std::uint32_t res, const std::vector<std::uint8_t>& px, bool srgb) {
+        const auto levels = static_cast<std::uint8_t>(std::floor(std::log2(static_cast<double>(res))) + 1);
+        Texture* t = Texture::Builder().width(res).height(res).levels(levels).sampler(Texture::Sampler::SAMPLER_2D)
+                         .format(srgb ? Texture::InternalFormat::SRGB8_A8 : Texture::InternalFormat::RGBA8)
+                         .usage(Texture::Usage::DEFAULT | Texture::Usage::GEN_MIPMAPPABLE).build(e);
+        if (!t) return nullptr;
+        auto* heap = new std::vector<std::uint8_t>(px);
+        Texture::PixelBufferDescriptor pb(heap->data(), heap->size(), Texture::Format::RGBA, Texture::Type::UBYTE,
+            [](void*, size_t, void* user) { delete static_cast<std::vector<std::uint8_t>*>(user); }, heap);
+        t->setImage(e, 0, std::move(pb));
+        t->generateMipmaps(e);
+        return t;
+    }
+    void bindProceduralTextures() {
+        if (!engine_ || !instance_ || !propInstance_) return;
+        const std::uint32_t res = plan_.shadowMapSize >= 1024 ? 512U : 256U;
+        const ProcTexture rock = synthesizeSurface(ProcSurface::Rock, res), bark = synthesizeSurface(ProcSurface::Bark, res / 2U);
+        rockA_ = uploadRgba8(*engine_, rock.res, rock.albedo, true);  rockD_ = uploadRgba8(*engine_, rock.res, rock.detail, false);
+        barkA_ = uploadRgba8(*engine_, bark.res, bark.albedo, true);  barkD_ = uploadRgba8(*engine_, bark.res, bark.detail, false);
+        if (!rockA_ || !rockD_ || !barkA_ || !barkD_) return;
+        TextureSampler smp(TextureSampler::MinFilter::LINEAR_MIPMAP_LINEAR, TextureSampler::MagFilter::LINEAR, TextureSampler::WrapMode::REPEAT);
+        smp.setAnisotropy(4.0f);
+        for (MaterialInstance* mi : {instance_, propInstance_}) {
+            mi->setParameter("rockAlbedo", rockA_, smp); mi->setParameter("rockDetail", rockD_, smp);
+            mi->setParameter("barkAlbedo", barkA_, smp); mi->setParameter("barkDetail", barkD_, smp);
+            mi->setParameter("timeSec", 0.0f);
+        }
+    }
+    void destroyProceduralTextures() {
+        if (!engine_) return;
+        for (Texture** t : {&rockA_, &rockD_, &barkA_, &barkD_}) if (*t) { engine_->destroy(*t); *t = nullptr; }
+    }
+    Texture* rockA_ = nullptr; Texture* rockD_ = nullptr; Texture* barkA_ = nullptr; Texture* barkD_ = nullptr;
     Texture* skyTex_ = nullptr; Texture* irrTex_ = nullptr; IndirectLight* ibl_ = nullptr;
     float skyKeyHour_ = -100.0f, skyKeyCloud_ = -1.0f;
     MaterialInstance* propInstance_ = nullptr; MaterialInstance* waterInstance_ = nullptr; Material* waterMaterial_ = nullptr;

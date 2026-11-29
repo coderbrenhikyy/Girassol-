@@ -70,3 +70,27 @@ TEST(sky_determinismo_mesma_entrada_mesma_saida) {
     const auto a = skyCubemap(16, s, 0.4f, 0.7f, false), b = skyCubemap(16, s, 0.4f, 0.7f, false);
     CHECK(a == b);
 }
+
+// ───── texturas procedurais (proctex.cpp)
+#include "girassol/proctex.hpp"
+TEST(proctex_rocha_e_casca_periodicas_validas_e_deterministicas) {
+    for (auto kind : {ProcSurface::Rock, ProcSurface::Bark}) {
+        const ProcTexture t = synthesizeSurface(kind, 64);
+        CHECK(t.res == 64 && t.albedo.size() == 64u * 64u * 4u && t.detail.size() == t.albedo.size());
+        // periodicidade: a diferença média através da borda (x=63→0 e y=63→0) é da mesma ordem que entre vizinhos internos
+        double edge = 0, inner = 0;
+        for (std::uint32_t k = 0; k < 64; ++k) {
+            edge += std::abs(t.albedo[(k * 64 + 0) * 4 + 3] - t.albedo[(k * 64 + 63) * 4 + 3]);
+            edge += std::abs(t.albedo[(0 * 64 + k) * 4 + 3] - t.albedo[(63 * 64 + k) * 4 + 3]);
+            inner += std::abs(t.albedo[(k * 64 + 31) * 4 + 3] - t.albedo[(k * 64 + 32) * 4 + 3]);
+            inner += std::abs(t.albedo[(31 * 64 + k) * 4 + 3] - t.albedo[(32 * 64 + k) * 4 + 3]);
+        }
+        CHECK_MSG(edge < 2.0 * inner + 64.0, "borda " + std::to_string(edge) + " interno " + std::to_string(inner));
+        // normal tangente: perto do plano em média; rugosidade alta (rocha/casca não são brilhantes)
+        double nz = 0, rough = 0;
+        for (std::size_t i = 0; i < 64u * 64u; ++i) { nz += std::abs(t.detail[i * 4] - 128) + std::abs(t.detail[i * 4 + 1] - 128); rough += t.detail[i * 4 + 3]; }
+        CHECK(nz / (64.0 * 64.0) < 90.0);
+        CHECK(rough / (64.0 * 64.0) > 170.0);
+        CHECK(synthesizeSurface(kind, 64).albedo == t.albedo);
+    }
+}

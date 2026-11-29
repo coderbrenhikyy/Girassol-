@@ -20,8 +20,8 @@ android {
         applicationId = "com.girassol"
         minSdk = 26
         targetSdk = 36
-        versionCode = 330
-        versionName = "3.3.0"
+        versionCode = 340
+        versionName = "3.4.0"
         externalNativeBuild {
             cmake {
                 cppFlags += listOf("-std=c++20", "-fexceptions", "-frtti")
