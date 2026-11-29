@@ -31,7 +31,7 @@ if(GIRASSOL_BUILD_TESTS)
                  tests/test_romance.cpp tests/test_immunity.cpp tests/test_perception_voice.cpp tests/test_lote2_integration.cpp
                  tests/test_lote3_science.cpp tests/test_lote3_integrity.cpp tests/test_lote3_cognition.cpp
                  tests/test_lote3_integration.cpp tests/test_lote3_fechamento.cpp tests/test_lote4_world3d.cpp tests/test_lote4_giraos.cpp
-                 tests/test_fase_a_validacao.cpp tests/test_fase_a2_detmath.cpp)
+                 tests/test_fase_a_validacao.cpp tests/test_fase_a2_detmath.cpp tests/test_sky.cpp)
   target_link_libraries(girassol_tests PRIVATE girassol_core)
   target_compile_options(girassol_tests PRIVATE ${GIRASSOL_WARN})
   add_test(NAME girassol_tests COMMAND girassol_tests)
@@ -55,6 +55,12 @@ if(GIRASSOL_BUILD_TESTS)
     add_test(NAME calibrar_constantes COMMAND ${Python3_EXECUTABLE} -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p "test_calibrar_constantes.py")
     add_test(NAME aether_ai COMMAND ${Python3_EXECUTABLE} -m unittest discover -s aether_ai -t . WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/aether)
   endif()
+endif()
+
+if(GIRASSOL_WITH_FILAMENT AND GIRASSOL_BUILD_TESTS)
+  # Ferramenta: renderiza o mundo real em Vulkan/GL por software e grava PPMs (tools/render_capture.cpp)
+  add_executable(render_capture tools/render_capture.cpp)
+  target_link_libraries(render_capture PRIVATE girassol_core)
 endif()
 
 if(GIRASSOL_BUILD_JNI)

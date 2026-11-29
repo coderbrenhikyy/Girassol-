@@ -110,7 +110,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Dependências
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev cmake clang libc++-dev libc++abi-dev libx11-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev cmake clang libc++-dev libc++abi-dev libx11-dev mesa-vulkan-drivers libvulkan1 python3-pil
       - name: Cache das dependências nativas
         uses: actions/cache@v5
         with:
@@ -139,6 +139,20 @@ jobs:
           ./build-native/girassol_tests fech | tee build-native/fech.txt
           grep -q "inferencia llama.cpp real" build-native/fech.txt
           ./build-native/girassol_tests | tee build-native/test-output.txt
+      - name: Render REAL do mundo no Filament (Vulkan por software/lavapipe) + verificação de imagem
+        run: |
+          set -a; . third_party/native/paths.env; set +a
+          PLATFORM=desktop OUT="$RUNNER_TEMP/matdesk" tools/compile_materials.sh
+          cmake --build build-native -j"$(nproc)" --target render_capture
+          export GIRASSOL_GFX_BACKEND=vulkan
+          ./build-native/render_capture "$RUNNER_TEMP/matdesk" build-native/shot 0 12
+          python3 tools/check_render.py build-native/shot
+      - name: Imagens do render
+        uses: actions/upload-artifact@v7
+        with:
+          name: render-filament
+          path: build-native/shot_*.ppm
+          if-no-files-found: ignore
       - name: Materiais Filament (matc)
         run: |
           set -a; . third_party/native/paths.env; set +a

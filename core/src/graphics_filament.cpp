@@ -15,6 +15,11 @@
 #include <filament/ColorGrading.h>
 #include <filament/Engine.h>
 #include <filament/IndexBuffer.h>
+#include <filament/IndirectLight.h>
+#include <filament/Texture.h>
+#include <backend/PixelBufferDescriptor.h>
+#include <geometry/SurfaceOrientation.h>
+#include <math/quat.h>
 #include <filament/LightManager.h>
 #include <filament/Material.h>
 #include <filament/MaterialInstance.h>
@@ -33,7 +38,10 @@
 #include <utils/EntityManager.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <iterator>
 #include <vector>
@@ -49,7 +57,31 @@ std::vector<std::uint8_t> readAll(const std::string& path) {
     return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
 }
 
-struct TerrainVertex { float3 pos; float4 tangents; float4 color; };
+struct TerrainVertex { float3 pos; float4 tangents; float4 color; float3 normal{0.0f, 1.0f, 0.0f}; };
+
+/// Calcula normais suaves (média ponderada por área) a partir dos triângulos e as converte no quaternion de
+/// referencial tangente que o Filament espera em VertexAttribute::TANGENTS. Sem isto o quaternion é {0,0,0,1}
+/// (normal inválida) e toda a iluminação sai errada.
+void finishMesh(std::vector<TerrainVertex>& v, const std::vector<std::uint32_t>& idx) {
+    if (v.empty()) return;
+    for (auto& x : v) x.normal = {0.0f, 0.0f, 0.0f};
+    for (std::size_t i = 0; i + 2 < idx.size(); i += 3) {
+        TerrainVertex& a = v[idx[i]]; TerrainVertex& b = v[idx[i + 1]]; TerrainVertex& c = v[idx[i + 2]];
+        const float3 n = cross(b.pos - a.pos, c.pos - a.pos);   // comprimento = 2·área
+        a.normal += n; b.normal += n; c.normal += n;
+    }
+    std::vector<float3> normals(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        const float l = length(v[i].normal);
+        normals[i] = l > 1e-12f ? v[i].normal / l : float3{0.0f, 1.0f, 0.0f};
+        v[i].normal = normals[i];
+    }
+    std::vector<quatf> q(v.size());
+    geometry::SurfaceOrientation* so = geometry::SurfaceOrientation::Builder().vertexCount(v.size()).normals(normals.data()).build();
+    so->getQuats(q.data(), q.size());
+    delete so;
+    for (std::size_t i = 0; i < v.size(); ++i) v[i].tangents = {q[i].x, q[i].y, q[i].z, q[i].w};
+}
 
 /// Upload assíncrono seguro: o Filament consome o buffer em outra thread; entregamos uma cópia no heap
 /// liberada pelo callback (o vetor de origem pode mudar no quadro seguinte sem corrida de dados).
@@ -69,8 +101,16 @@ public:
         if (engine_) detach();
         if (width <= 0 || height <= 0) return false;
         headless_ = nativeWindow == nullptr;
-        if (headless_) {
+        const char* envBackend = std::getenv("GIRASSOL_GFX_BACKEND");
+        const std::string eb = envBackend ? envBackend : "";
+        // Host: sem janela e sem pedido explícito de GPU ⇒ NOOP (CI). Com GIRASSOL_GFX_BACKEND=vulkan|gles, renderiza de
+        // verdade em uma swapchain headless (ex.: Vulkan por software/lavapipe), o que permite capturar imagens reais.
+        const bool realHeadless = headless_ && (eb == "vulkan" || eb == "gles" || eb == "opengl");
+        realHeadless_ = realHeadless;
+        if (headless_ && !realHeadless) {
             engine_ = Engine::create(Engine::Backend::NOOP);
+        } else if (realHeadless) {
+            engine_ = Engine::create(eb == "vulkan" ? Engine::Backend::VULKAN : Engine::Backend::OPENGL);
         } else {
             // Compatibilidade de drivers (Mali/Adreno/PowerVR/Xclipse): OpenGL ES 3 é o padrão porque é o caminho mais
             // testado em SoCs ARM; o Vulkan só é tentado quando o app o autoriza (GIRASSOL_GFX_BACKEND=vulkan), pois um
@@ -82,7 +122,7 @@ public:
             if (!engine_ && !vulkanFirst) engine_ = Engine::create(Engine::Backend::VULKAN);
         }
         if (!engine_) return false;
-        swap_ = headless_ ? engine_->createSwapChain(static_cast<uint32_t>(width), static_cast<uint32_t>(height), 0)
+        swap_ = headless_ ? engine_->createSwapChain(static_cast<uint32_t>(width), static_cast<uint32_t>(height), realHeadless ? SwapChain::CONFIG_READABLE : 0)
                           : engine_->createSwapChain(nativeWindow);
         renderer_ = engine_->createRenderer();
         scene_ = engine_->createScene();
@@ -93,17 +133,39 @@ public:
         view_->setScene(scene_);
         view_->setCamera(camera_);
         resize(width, height);
-        skybox_ = Skybox::Builder().color({0.0f, 0.0f, 0.0f, 1.0f}).build(*engine_);   // OLED preto puro
-        scene_->setSkybox(skybox_);
+        // Céu e IBL são gerados em updateSky() no primeiro quadro (dependem da hora e das nuvens do mundo).
         sun_ = utils::EntityManager::get().create();
-        LightManager::Builder(LightManager::Type::SUN).color({1.0f, 0.96f, 0.88f}).intensity(110000.0f)
-            .direction({0.3f, -1.0f, -0.4f}).castShadows(true).build(*engine_, sun_);
+        LightManager::ShadowOptions sh; sh.mapSize = static_cast<uint32_t>(std::clamp(plan_.shadowMapSize, 512, 2048)); sh.stable = true;
+        sh.shadowCascades = 3; sh.shadowFar = 1200.0f; sh.stable = true; sh.lispsm = true;
+        LightManager::Builder(LightManager::Type::SUN).color({1.0f, 0.96f, 0.88f}).intensity(110000.0f).sunAngularRadius(0.54f).sunHaloSize(2.0f).sunHaloFalloff(80.0f)
+            .direction({0.3f, -1.0f, -0.4f}).castShadows(true).shadowOptions(sh).build(*engine_, sun_);
         scene_->addEntity(sun_);
+        camera_->setExposure(16.0f, 1.0f / 125.0f, 200.0f);
         if (!materialDir_.empty()) {
             const auto blob = readAll(materialDir_ + "/terrain.filamat");
             if (!blob.empty()) {
                 material_ = Material::Builder().package(blob.data(), blob.size()).build(*engine_);
-                if (material_) instance_ = material_->createInstance();
+                if (material_) {
+                    instance_ = material_->createInstance();
+                    instance_->setParameter("wetness", 0.0f);
+                    instance_->setParameter("grain", 1.0f);
+                    instance_->setParameter("snowY", 1.0e9f);
+                    instance_->setParameter("mode", 1.0f);
+                    propInstance_ = material_->createInstance();
+                    propInstance_->setParameter("wetness", 0.0f);
+                    propInstance_->setParameter("grain", 1.0f);
+                    propInstance_->setParameter("snowY", 1.0e9f);
+                    propInstance_->setParameter("mode", 0.0f);
+                }
+            }
+            const auto wblob = readAll(materialDir_ + "/water.filamat");
+            if (!wblob.empty()) {
+                waterMaterial_ = Material::Builder().package(wblob.data(), wblob.size()).build(*engine_);
+                if (waterMaterial_) {
+                    waterInstance_ = waterMaterial_->createInstance();
+                    waterInstance_->setParameter("time", 0.0f);
+                    waterInstance_->setParameter("deepColor", float3{0.02f, 0.10f, 0.16f});
+                }
             }
         }
         return true;
@@ -130,14 +192,19 @@ public:
         dr.quality = p.upscaler == Upscaler::GsrTemporal ? QualityLevel::HIGH : QualityLevel::MEDIUM;   // FSR1 em HIGH+
         view_->setDynamicResolutionOptions(dr);
         View::BloomOptions bloom; bloom.enabled = p.bloom > 0.01; bloom.strength = static_cast<float>(0.12 * p.bloom); bloom.threshold = true;
+        if (dbg() & 16) bloom.enabled = false;
         view_->setBloomOptions(bloom);
         View::MultiSampleAntiAliasingOptions msaa; msaa.enabled = p.msaa > 1; msaa.sampleCount = static_cast<uint8_t>(std::clamp(p.msaa, 1, 8));
         view_->setMultiSampleAntiAliasingOptions(msaa);
         View::TemporalAntiAliasingOptions taa; taa.enabled = p.upscaler == Upscaler::GsrTemporal;
         view_->setTemporalAntiAliasingOptions(taa);
-        View::VignetteOptions vig; vig.enabled = true; vig.midPoint = 0.6f; vig.feather = 0.6f;
+        View::VignetteOptions vig; vig.enabled = true; vig.midPoint = 0.78f; vig.feather = 0.5f;
+        if (dbg() & 32) vig.enabled = false;
         view_->setVignetteOptions(vig);
         view_->setShadowingEnabled(p.shadowMapSize >= 512);
+        View::AmbientOcclusionOptions ao; ao.enabled = p.shadowMapSize >= 1024; ao.radius = 0.35f; ao.intensity = 1.1f; ao.quality = QualityLevel::LOW;
+        view_->setAmbientOcclusionOptions(ao);
+        view_->setShadowType(p.shadowMapSize >= 1024 ? View::ShadowType::PCF : View::ShadowType::PCF);
         if (!grading_) {
             // Curva fílmica (base da emulação Kodak 2383 / Dehancer; grão e halação ficam no pós AGSL do Compose)
             FilmicToneMapper filmic;
@@ -174,15 +241,22 @@ public:
             environmentRevision_ = f.stateRevision;
             environmentDirty_ = false;
         }
-        const float el = std::clamp(f.sunElevation, -1.0f, 1.0f);
-        auto& lm = engine_->getLightManager();
-        if (auto li = lm.getInstance(sun_); li.isValid()) {
-            lm.setDirection(li, normalize(float3{0.3f, -std::max(0.05f, el), -0.4f}));
-            lm.setIntensity(li, 110000.0f * std::max(0.02f, el));
-        }
+        const SunState sun = sunForHour(f.hour, f.dayOfYear, f.latitudeDeg, f.cloudCover);
+        updateSky(f, sun);
+        updateAtmosphere(f, sun);
+        const float tsec = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0_).count();
+        if (waterInstance_) waterInstance_->setParameter("time", tsec);
+        if (instance_) { instance_->setParameter("wetness", std::clamp(f.precipitation / 5.0f, 0.0f, 1.0f)); instance_->setParameter("snowY", f.snowLine * 0.004f); }
         camera_->lookAt({f.cameraX, f.cameraZ, f.cameraY}, {f.targetX, f.targetZ, f.targetY}, {0, 1, 0});
         if (renderer_->beginFrame(swap_)) {
             renderer_->render(view_);
+            if (wantCapture_ && realHeadless_) {
+                capturePixels_.assign(static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_) * 4U, 0U);
+                captureW_ = width_; captureH_ = height_; captureDone_ = false;
+                backend::PixelBufferDescriptor pb(capturePixels_.data(), capturePixels_.size(), backend::PixelDataFormat::RGBA, backend::PixelDataType::UBYTE,
+                    [](void*, size_t, void* user) { *static_cast<bool*>(user) = true; }, &captureDone_);
+                renderer_->readPixels(0, 0, static_cast<uint32_t>(width_), static_cast<uint32_t>(height_), std::move(pb));
+            }
             renderer_->endFrame();
             ++frames_;
             return true;
@@ -200,11 +274,14 @@ public:
         destroyStructures();
         if (vb_) engine_->destroy(vb_);
         if (ib_) engine_->destroy(ib_);
+        if (propInstance_) { engine_->destroy(propInstance_); propInstance_ = nullptr; }
         if (instance_) engine_->destroy(instance_);
         if (material_) engine_->destroy(material_);
         if (grading_) engine_->destroy(grading_);
         if (!sun_.isNull()) { engine_->destroy(sun_); em.destroy(sun_); sun_ = {}; }
-        if (skybox_) engine_->destroy(skybox_);
+        destroySky();
+        if (waterInstance_) { engine_->destroy(waterInstance_); waterInstance_ = nullptr; }
+        if (waterMaterial_) { engine_->destroy(waterMaterial_); waterMaterial_ = nullptr; }
         if (!cameraEntity_.isNull()) { engine_->destroyCameraComponent(cameraEntity_); em.destroy(cameraEntity_); cameraEntity_ = {}; }
         if (view_) engine_->destroy(view_);
         if (scene_) engine_->destroy(scene_);
@@ -212,7 +289,7 @@ public:
         if (swap_) engine_->destroy(swap_);
         Engine::destroy(&engine_);
         engine_ = nullptr; swap_ = nullptr; renderer_ = nullptr; scene_ = nullptr; view_ = nullptr; camera_ = nullptr;
-        skybox_ = nullptr; material_ = nullptr; instance_ = nullptr; grading_ = nullptr; vb_ = nullptr; ib_ = nullptr;
+        material_ = nullptr; instance_ = nullptr; grading_ = nullptr; vb_ = nullptr; ib_ = nullptr;
         meshSide_ = 0;
         terrainDataTick_ = -1;
         vegetationTick_ = -1;
@@ -229,11 +306,27 @@ public:
     std::uint64_t framesRendered() const override { return frames_; }
     ~FilamentBackend() override { detach(); }
 
+    bool capture(const FrameData& f, std::vector<std::uint8_t>& rgba, int& w, int& h) override {
+        if (!engine_ || !realHeadless_) return false;
+        if (dbg() & 8) std::fprintf(stderr, "[gfx] hora %.1f dia %.1f lat %.1f nuvens %.2f chuva %.3f umid %.2f vento %.1f neve %.0f\n", static_cast<double>(f.hour), static_cast<double>(f.dayOfYear), static_cast<double>(f.latitudeDeg), static_cast<double>(f.cloudCover), static_cast<double>(f.precipitation), static_cast<double>(f.humidity), static_cast<double>(f.windMs), static_cast<double>(f.snowLine));
+        wantCapture_ = true;
+        const bool ok = render(f);
+        wantCapture_ = false;
+        if (!ok) return false;
+        engine_->flushAndWait();
+        if (!captureDone_) return false;
+        w = captureW_; h = captureH_;
+        rgba.assign(capturePixels_.size(), 0U);
+        rgba = capturePixels_;   // no Vulkan a linha 0 já é o topo
+        return true;
+    }
+
 private:
     static float4 colorFor(const FrameData& f, std::size_t k) {
         const float w = f.water[k], b = std::clamp(f.biomass[k] / 25.0f, 0.0f, 1.0f), fi = std::clamp(f.fire[k], 0.0f, 1.0f);
-        float3 c = float3{0.32f, 0.27f, 0.20f} * (1 - b) + float3{0.10f, 0.32f, 0.12f} * b;
-        if (w > 0.5f) c = {0.05f, 0.16f, 0.30f};
+        const float j = 0.88f + 0.24f * static_cast<float>(cellHash(static_cast<int>(k % 4096u), static_cast<int>(k / 4096u)) & 0xFFu) / 255.0f;
+        float3 c = (float3{0.36f, 0.30f, 0.22f} * (1 - b) + float3{0.13f, 0.30f, 0.10f} * b) * j;
+        if (w > 0.5f) c = float3{0.06f, 0.14f, 0.20f} * j;
         c = c * (1 - fi) + float3{1.0f, 0.35f, 0.05f} * fi;
         return {c, 1.0f};
     }
@@ -344,8 +437,8 @@ private:
                 const float oz = static_cast<float>((seed >> 24) & 0xFFFFu) / 65535.0f - 0.5f;
                 const float base = f.heights[k] * 0.004f;
                 appendTree(vegetationVerts_, vegetationIndices_,
-                           static_cast<float>(x) + ox * 0.36f, static_cast<float>(y) + oz * 0.36f,
-                           base, biomass, f.fire[k], seed);
+                           static_cast<float>(x) + ox * 0.9f, static_cast<float>(y) + oz * 0.9f,
+                           base, biomass * (0.7f + 0.6f * static_cast<float>((seed >> 40) & 0xFFu) / 255.0f), f.fire[k], seed);
             }
         }
         vegetationTick_ = f.tick;
@@ -359,6 +452,7 @@ private:
             .build(*engine_);
         vegetationIb_ = IndexBuffer::Builder().indexCount(static_cast<uint32_t>(vegetationIndices_.size())).bufferType(IndexBuffer::IndexType::UINT).build(*engine_);
         if (!vegetationVb_ || !vegetationIb_) { destroyVegetation(); return; }
+        finishMesh(vegetationVerts_, vegetationIndices_);
         vegetationVb_->setBufferAt(*engine_, 0, ownedCopy(vegetationVerts_));
         vegetationIb_->setBuffer(*engine_, ownedCopy(vegetationIndices_));
         vegetation_ = utils::EntityManager::get().create();
@@ -366,7 +460,7 @@ private:
         rb.boundingBox({{0.0f, -10.0f, 0.0f}, {static_cast<float>(f.side), 18.0f, static_cast<float>(f.side)}})
           .geometry(0, RenderableManager::PrimitiveType::TRIANGLES, vegetationVb_, vegetationIb_)
           .castShadows(true).receiveShadows(true);
-        if (instance_) rb.material(0, instance_);
+        if (propInstance_) rb.material(0, propInstance_);
         rb.build(*engine_, vegetation_);
         scene_->addEntity(vegetation_);
     }
@@ -492,6 +586,7 @@ private:
             .build(*engine_);
         wildlifeIb_ = IndexBuffer::Builder().indexCount(static_cast<uint32_t>(wildlifeIndices_.size())).bufferType(IndexBuffer::IndexType::UINT).build(*engine_);
         if (!wildlifeVb_ || !wildlifeIb_) { destroyWildlife(); return; }
+        finishMesh(wildlifeVerts_, wildlifeIndices_);
         wildlifeVb_->setBufferAt(*engine_, 0, ownedCopy(wildlifeVerts_));
         wildlifeIb_->setBuffer(*engine_, ownedCopy(wildlifeIndices_));
         wildlife_ = utils::EntityManager::get().create();
@@ -499,7 +594,7 @@ private:
         rb.boundingBox({{0.0f, -10.0f, 0.0f}, {static_cast<float>(f.side), 6.0f, static_cast<float>(f.side)}})
           .geometry(0, RenderableManager::PrimitiveType::TRIANGLES, wildlifeVb_, wildlifeIb_)
           .castShadows(true).receiveShadows(true);
-        if (instance_) rb.material(0, instance_);
+        if (propInstance_) rb.material(0, propInstance_);
         rb.build(*engine_, wildlife_);
         scene_->addEntity(wildlife_);
     }
@@ -523,15 +618,13 @@ private:
         waterIndices_.clear();
         const std::size_t cells = static_cast<std::size_t>(f.side) * static_cast<std::size_t>(f.side);
         if (f.water.size() != cells) return;
-        const std::size_t budget = static_cast<std::size_t>(std::clamp(plan_.particleBudget / 5, 256, 4096));
-        const int spacing = std::max(1, static_cast<int>(std::ceil(
-            std::sqrt(static_cast<double>(cells) / static_cast<double>(budget)))));
+        const int spacing = 1;   // água contínua: uma face por célula (sem decimação, senão aparecem "ilhas" quadradas)
         const float4 waterColor{0.035f, 0.16f, 0.29f, 0.94f};
         for (int y = spacing / 2; y < f.side; y += spacing) {
             for (int x = spacing / 2; x < f.side; x += spacing) {
                 const std::size_t k = static_cast<std::size_t>(y) * static_cast<std::size_t>(f.side) + static_cast<std::size_t>(x);
                 const float amount = f.water[k];
-                if (!std::isfinite(amount) || amount <= 0.5f) continue;
+                if (!std::isfinite(amount) || amount <= 0.5f || amount >= 9999.0f) continue;   // oceano: plano infinito abaixo
                 const float ground = f.heights[k] * 0.004f;
                 const float surface = amount >= 9999.0f ? 0.0f : ground + std::min(amount * 0.0001f, 0.22f);
                 const float x0 = static_cast<float>(x), z0 = static_cast<float>(y);
@@ -546,6 +639,15 @@ private:
                                                            first + 2U, first + 1U, first + 3U});
             }
         }
+        {   // oceano até o horizonte: um quadrilátero gigante no nível do mar (a névoa o funde ao céu)
+            const float R = 3000.0f, S = static_cast<float>(f.side), y0 = 0.004f - 0.002f;
+            const uint32_t first = static_cast<uint32_t>(waterVerts_.size());
+            appendVertex(waterVerts_, {-R, y0, -R}, waterColor);
+            appendVertex(waterVerts_, {-R, y0, S + R}, waterColor);
+            appendVertex(waterVerts_, {S + R, y0, -R}, waterColor);
+            appendVertex(waterVerts_, {S + R, y0, S + R}, waterColor);
+            waterIndices_.insert(waterIndices_.end(), {first, first + 1U, first + 2U, first + 2U, first + 1U, first + 3U});
+        }
         if (waterVerts_.empty() || waterIndices_.empty()) return;
         waterVb_ = VertexBuffer::Builder().vertexCount(static_cast<uint32_t>(waterVerts_.size())).bufferCount(1)
             .attribute(VertexAttribute::POSITION, 0, VertexBuffer::AttributeType::FLOAT3, 0, sizeof(TerrainVertex))
@@ -554,14 +656,15 @@ private:
             .build(*engine_);
         waterIb_ = IndexBuffer::Builder().indexCount(static_cast<uint32_t>(waterIndices_.size())).bufferType(IndexBuffer::IndexType::UINT).build(*engine_);
         if (!waterVb_ || !waterIb_) { destroyWater(); return; }
+        finishMesh(waterVerts_, waterIndices_);
         waterVb_->setBufferAt(*engine_, 0, ownedCopy(waterVerts_));
         waterIb_->setBuffer(*engine_, ownedCopy(waterIndices_));
         waterMesh_ = utils::EntityManager::get().create();
         RenderableManager::Builder rb(1);
-        rb.boundingBox({{0.0f, -2.0f, 0.0f}, {static_cast<float>(f.side), 20.0f, static_cast<float>(f.side)}})
+        rb.boundingBox({{-3000.0f, -2.0f, -3000.0f}, {static_cast<float>(f.side) + 3000.0f, 20.0f, static_cast<float>(f.side) + 3000.0f}})
           .geometry(0, RenderableManager::PrimitiveType::TRIANGLES, waterVb_, waterIb_)
           .castShadows(false).receiveShadows(false);
-        if (instance_) rb.material(0, instance_);
+        if (waterInstance_) rb.material(0, waterInstance_); else if (instance_) rb.material(0, instance_);
         rb.build(*engine_, waterMesh_);
         scene_->addEntity(waterMesh_);
     }
@@ -678,6 +781,7 @@ private:
             .build(*engine_);
         structuresIb_ = IndexBuffer::Builder().indexCount(static_cast<uint32_t>(structuresIndices_.size())).bufferType(IndexBuffer::IndexType::UINT).build(*engine_);
         if (!structuresVb_ || !structuresIb_) { destroyStructures(); return; }
+        finishMesh(structuresVerts_, structuresIndices_);
         structuresVb_->setBufferAt(*engine_, 0, ownedCopy(structuresVerts_));
         structuresIb_->setBuffer(*engine_, ownedCopy(structuresIndices_));
         structuresMesh_ = utils::EntityManager::get().create();
@@ -685,7 +789,7 @@ private:
         rb.boundingBox({{0.0f, -10.0f, 0.0f}, {static_cast<float>(f.side), 20.0f, static_cast<float>(f.side)}})
           .geometry(0, RenderableManager::PrimitiveType::TRIANGLES, structuresVb_, structuresIb_)
           .castShadows(true).receiveShadows(true);
-        if (instance_) rb.material(0, instance_);
+        if (propInstance_) rb.material(0, propInstance_);
         rb.build(*engine_, structuresMesh_);
         scene_->addEntity(structuresMesh_);
     }
@@ -716,6 +820,7 @@ private:
                   .attribute(VertexAttribute::TANGENTS, 0, VertexBuffer::AttributeType::FLOAT4, 12, sizeof(TerrainVertex))
                   .attribute(VertexAttribute::COLOR, 0, VertexBuffer::AttributeType::FLOAT4, 28, sizeof(TerrainVertex))
                   .build(*engine_);
+        finishMesh(verts_, indices_);
         vb_->setBufferAt(*engine_, 0, ownedCopy(verts_));
         ib_ = IndexBuffer::Builder().indexCount(static_cast<uint32_t>(indices_.size())).bufferType(IndexBuffer::IndexType::UINT).build(*engine_);
         ib_->setBuffer(*engine_, ownedCopy(indices_));
@@ -735,6 +840,91 @@ private:
         terrainRevision_ = f.stateRevision;
     }
 
+    // ───────────── Céu, IBL, névoa, sol (realismo) ─────────────
+    /// Cubemap RGB float → Texture R11F_G11F_B10F com cadeia de mips calculada na CPU (média 2×2). Evita generateMipmaps,
+    /// que exige formato renderável (R11F_G11F_B10F não é renderável no OpenGL ES 3.0 sem extensões).
+    template <int N> static Texture* makeCube(Engine& e, int size, int levels, const std::vector<float>& rgb) {
+        Texture* t = Texture::Builder().width(static_cast<uint32_t>(size)).height(static_cast<uint32_t>(size)).levels(static_cast<uint8_t>(levels))
+                         .format(Texture::InternalFormat::R11F_G11F_B10F).sampler(Texture::Sampler::SAMPLER_CUBEMAP).usage(Texture::Usage::DEFAULT).build(e);
+        if (!t) return nullptr;
+        std::vector<float> cur = rgb;
+        int sz = size;
+        for (int level = 0; level < levels; ++level) {
+            auto* heap = new std::vector<float>(cur);
+            Texture::PixelBufferDescriptor pb(heap->data(), heap->size() * sizeof(float), Texture::Format::RGB, Texture::Type::FLOAT,
+                [](void*, size_t, void* user) { delete static_cast<std::vector<float>*>(user); }, heap);
+            t->setImage(e, static_cast<size_t>(level), 0, 0, 0, static_cast<uint32_t>(sz), static_cast<uint32_t>(sz), 6, std::move(pb));
+            if (level + 1 >= levels || sz <= 1) break;
+            const int ns = sz / 2;
+            std::vector<float> next(static_cast<std::size_t>(6) * static_cast<std::size_t>(ns) * static_cast<std::size_t>(ns) * 3U);
+            for (int face = 0; face < 6; ++face)
+                for (int y = 0; y < ns; ++y)
+                    for (int x = 0; x < ns; ++x)
+                        for (int c = 0; c < 3; ++c) {
+                            auto at = [&](int xx, int yy) { return cur[((static_cast<std::size_t>(face) * static_cast<std::size_t>(sz) + static_cast<std::size_t>(yy)) * static_cast<std::size_t>(sz) + static_cast<std::size_t>(xx)) * 3U + static_cast<std::size_t>(c)]; };
+                            next[((static_cast<std::size_t>(face) * static_cast<std::size_t>(ns) + static_cast<std::size_t>(y)) * static_cast<std::size_t>(ns) + static_cast<std::size_t>(x)) * 3U + static_cast<std::size_t>(c)] =
+                                0.25f * (at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1));
+                        }
+            cur.swap(next); sz = ns;
+        }
+        return t;
+    }
+    static int dbg() { static const int v = [] { const char* e = std::getenv("GIRASSOL_GFX_DEBUG"); return e ? std::atoi(e) : 0; }(); return v; }
+    void destroySky() {
+        if (!engine_) return;
+        if (ibl_) { scene_->setIndirectLight(nullptr); engine_->destroy(ibl_); ibl_ = nullptr; }
+        if (skybox_) { scene_->setSkybox(nullptr); engine_->destroy(skybox_); skybox_ = nullptr; }
+        if (skyTex_) { engine_->destroy(skyTex_); skyTex_ = nullptr; }
+        if (irrTex_) { engine_->destroy(irrTex_); irrTex_ = nullptr; }
+        skyKeyHour_ = -100.0f;
+    }
+    /// Reconstrói céu/IBL quando a hora (≥ 0,2 h) ou a cobertura de nuvens (≥ 0,08) mudam o suficiente.
+    void updateSky(const FrameData& f, const SunState& sun) {
+        if (!engine_ || !scene_) return;
+        if (std::fabs(f.hour - skyKeyHour_) < 0.2f && std::fabs(f.cloudCover - skyKeyCloud_) < 0.08f && skybox_) return;
+        skyKeyHour_ = f.hour; skyKeyCloud_ = f.cloudCover;
+        Skybox* oldSky = skybox_; IndirectLight* oldIbl = ibl_; Texture* oldTex = skyTex_; Texture* oldIrr = irrTex_;
+        const int sz = 128;   // 128² por face: estrelas e disco solar nítidos
+        skyTex_ = makeCube<0>(*engine_, sz, 7, skyCubemap(sz, sun, f.cloudCover, f.humidity, false));
+        irrTex_ = makeCube<0>(*engine_, 16, 1, skyCubemap(16, sun, f.cloudCover, f.humidity, true));
+        if (skyTex_) skybox_ = Skybox::Builder().environment(skyTex_).intensity(30000.0f).build(*engine_);
+        if (skyTex_ && irrTex_) ibl_ = IndirectLight::Builder().reflections(skyTex_).irradiance(irrTex_).intensity(30000.0f).build(*engine_);
+        scene_->setSkybox(skybox_);
+        scene_->setIndirectLight((dbg() & 2) ? nullptr : ibl_);
+        if (oldSky) engine_->destroy(oldSky);
+        if (oldIbl) engine_->destroy(oldIbl);
+        if (oldTex) engine_->destroy(oldTex);
+        if (oldIrr) engine_->destroy(oldIrr);
+    }
+    void updateAtmosphere(const FrameData& f, const SunState& sun) {
+        // sol/lua: direção, cor e intensidade pela hora; nuvens atenuam
+        auto& lm = engine_->getLightManager();
+        if (auto li = lm.getInstance(sun_); li.isValid()) {
+            lm.setDirection(li, normalize(float3{-sun.dir.x, -sun.dir.y, -sun.dir.z}));
+            lm.setColor(li, {sun.r, sun.g, sun.b});
+            lm.setIntensity(li, (dbg() & 4) ? 1.0f : std::max(sun.lux, 1.0f));
+        }
+        // névoa de perspectiva aérea: cor do horizonte; densidade cresce com umidade, chuva e nuvens
+        const SkySample hz = skyHorizon(sun, f.cloudCover, f.humidity);
+        View::FogOptions fog;
+        fog.enabled = plan_.viewDistanceCells >= 8;
+        fog.color = {hz.r, hz.g, hz.b};
+        fog.density = 0.0009f + 0.0016f * std::clamp(f.humidity, 0.0f, 1.0f) + 0.004f * std::clamp(f.precipitation / 10.0f, 0.0f, 1.0f);
+        fog.distance = 20.0f;
+        fog.height = -2.0f; fog.heightFalloff = 0.12f;
+        fog.maximumOpacity = 0.9f;
+        fog.cutOffDistance = 1.0e6f;   // o céu (skybox) fica de fora
+        if (dbg() & 1) fog.enabled = false;
+        view_->setFogOptions(fog);
+        // exposição do dia/noite: a câmera "abre a íris" à noite (EV baixo) para o luar ser visível
+        const float night = 1.0f - std::clamp((sun.elevation + 0.05f) / 0.3f, 0.0f, 1.0f);
+        camera_->setExposure(16.0f, 1.0f / 125.0f, 200.0f * (1.0f + 3.0f * night));
+    }
+
+    Texture* skyTex_ = nullptr; Texture* irrTex_ = nullptr; IndirectLight* ibl_ = nullptr;
+    float skyKeyHour_ = -100.0f, skyKeyCloud_ = -1.0f;
+    MaterialInstance* propInstance_ = nullptr; MaterialInstance* waterInstance_ = nullptr; Material* waterMaterial_ = nullptr;
+    std::vector<std::uint8_t> capturePixels_; bool captureDone_ = false; int captureW_ = 0, captureH_ = 0; bool wantCapture_ = false;
     Engine* engine_ = nullptr; SwapChain* swap_ = nullptr; Renderer* renderer_ = nullptr; Scene* scene_ = nullptr; View* view_ = nullptr;
     Camera* camera_ = nullptr; utils::Entity cameraEntity_{}, sun_{}, terrain_{}, vegetation_{}, wildlife_{}, waterMesh_{}, structuresMesh_{}; Skybox* skybox_ = nullptr;
     Material* material_ = nullptr; MaterialInstance* instance_ = nullptr; ColorGrading* grading_ = nullptr;
@@ -749,6 +939,7 @@ private:
     std::vector<TerrainVertex> waterVerts_; std::vector<uint32_t> waterIndices_;
     std::vector<TerrainVertex> structuresVerts_; std::vector<uint32_t> structuresIndices_;
     std::string materialDir_;
+    std::chrono::steady_clock::time_point t0_ = std::chrono::steady_clock::now(); bool realHeadless_ = false;
     bool headless_ = false, vegetationDirty_ = true, wildlifeDirty_ = true, environmentDirty_ = true;
     std::int64_t terrainDataTick_ = -1, vegetationTick_ = -1, wildlifeTick_ = -1, environmentTick_ = -1;
     std::uint64_t terrainRevision_ = 0, vegetationRevision_ = 0, wildlifeRevision_ = 0, environmentRevision_ = 0;

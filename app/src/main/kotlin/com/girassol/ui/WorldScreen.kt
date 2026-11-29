@@ -115,7 +115,22 @@ fun GirassolApp(vm: WorldViewModel) {
                             "Gerando o mundo", "Mata nativa em terreno vazio: solo, clima, fauna e patógenos sendo semeados. Isto leva alguns segundos na primeira vez.",
                             Oled.Sun, null, null, loading = true,
                         )
-                        else -> LazyColumn(
+                        else -> Column(Modifier.fillMaxSize()) {
+                        // O viewport 3D fica FORA da lista rolável: dentro dela cada rolagem destruiria/recriaria a superfície do Filament.
+                        if (tab == 0 && hub.mundoPanel == MundoPanel.VISAO && hub.gfx3dEnabled) {
+                            Box(Modifier.fillMaxWidth().height(300.dp).padding(top = 8.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(18.dp))) {
+                                World3DViewport(Modifier.fillMaxSize())
+                                val msg = when {
+                                    hub.graphics3dError != null -> hub.graphics3dError
+                                    !hub.graphics3dReady -> "Inicializando o mundo 3D…"
+                                    else -> null
+                                }
+                                if (msg != null) Text(msg ?: "", style = MaterialTheme.typography.labelSmall, color = if (hub.graphics3dError != null) Oled.Danger else Oled.Muted,
+                                    modifier = Modifier.align(Alignment.Center).padding(16.dp))
+                            }
+                        }
+                        LazyColumn(
+                            Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             contentPadding = PaddingValues(top = 8.dp, bottom = 100.dp),
                         ) {
@@ -128,6 +143,7 @@ fun GirassolApp(vm: WorldViewModel) {
                                 3 -> healthTab(w)
                                 else -> dialogsTab(w)
                             }
+                        }
                         }
                     }
                 }
@@ -190,6 +206,7 @@ private fun Header(w: WorldState, hub: HubState) {
     Column {
         Text("Girassol", style = MaterialTheme.typography.displaySmall, color = Oled.Sun)
         Text("v${w.versao} · dia ${w.dia} · ${w.hora}h · pop ${w.populacao} · ${w.clima.tempo}", style = MaterialTheme.typography.labelMedium, color = Oled.Muted)
+        if (w.populacao == 0) Text("Mundo natural · nenhum cidadão (a sociedade só surge se você fundá-la)", style = MaterialTheme.typography.labelSmall, color = Oled.Leaf)
         Text("${if (hub.running) "rodando" else "pausado"} · ×${f(hub.timeScale, 0)} · ${hub.lastTicks} h no último quadro", style = MaterialTheme.typography.labelSmall, color = Oled.Muted)
     }
 }
@@ -259,7 +276,7 @@ private fun LazyListScope.worldTab(
         else -> Unit
     }
     item {
-        Section("Mapa do mundo") {
+        Section("Mapa 2D do mundo") {
             val l = hub.layers
             if (l == null) Line("Carregando o terreno…", Oled.Muted)
             else WorldMap(w, l, hub.observer) { x, y -> if (!hub.vigil) vm.cameraFree(x, y) }
@@ -274,13 +291,8 @@ private fun LazyListScope.worldTab(
             }
             if (hub.gfx3dBlocked) Line("O 3D foi desligado automaticamente porque o driver gráfico deste aparelho derrubou o app. Toque em \"Ligar 3D\" para tentar de novo.", Oled.Danger)
             if (hub.gfx3dEnabled) {
-                World3DViewport(Modifier.fillMaxWidth().height(300.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp)))
-                when {
-                    hub.graphics3dError != null -> Line(hub.graphics3dError, Oled.Danger)
-                    !hub.graphics3dReady -> Line("Inicializando o terreno 3D…", Oled.Muted)
-                    else -> Line("Arraste para orbitar · pinça para aproximar ou afastar", Oled.Muted)
-                }
-            } else if (!hub.gfx3dBlocked) Line("Desligado por padrão para poupar bateria e garantir estabilidade; o mapa 2D acima mostra o mesmo mundo.", Oled.Muted)
+                Line(if (hub.graphics3dReady) "Arraste no 3D para orbitar · pinça para aproximar/afastar · ciclo dia/noite, céu, chuva e névoa seguem o clima do mundo." else "O 3D aparece no topo da tela.", Oled.Muted)
+            } else if (!hub.gfx3dBlocked) Line("3D desligado: o mapa 2D mostra o mesmo mundo.", Oled.Muted)
         }
     }
     observerSection(w, hub, vm)

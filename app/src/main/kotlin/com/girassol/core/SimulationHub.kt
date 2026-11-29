@@ -135,7 +135,7 @@ object SimulationHub {
         appCtx = app
         CrashGuard.install(app)
         val blocked = CrashGuard.gfx3dBlocked(app)
-        val wanted = app.getSharedPreferences("girassol", Context.MODE_PRIVATE).getBoolean("gfx3d", false)
+        val wanted = app.getSharedPreferences("girassol", Context.MODE_PRIVATE).getBoolean("gfx3d", true)   // 3D ligado por padrão; a sentinela do CrashGuard o desliga se o driver derrubar o app
         _state.value = _state.value.copy(
             crashReport = CrashGuard.lastReport(app), gfx3dBlocked = blocked, gfx3dEnabled = wanted && !blocked,
         )

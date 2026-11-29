@@ -88,7 +88,7 @@ class UiScreenshotTest {
         val (w, l) = world()
         SimulationHub.setStateForTest(HubState(world = w, layers = l, starting = false, plan = "tier 8GB", crashReport = "Fri — Quadro da simulação\njava.lang.RuntimeException: x"))
         show { GirassolApp(vm()) }
-        rule.onNodeWithText("Mapa do mundo").assertIsDisplayed()
+        rule.onNodeWithText("Mapa 2D do mundo").assertIsDisplayed()
         shot("03_mundo_mapa")
         rule.onNodeWithText("Vista 3D (Google Filament)").assertExists()
         rule.onNodeWithText("Ligar 3D").assertExists()

@@ -1,30 +1,60 @@
-// Projeto Girassol v3.1.0 — terrain.mat (Lote 3). Compilar: matc -p mobile -a vulkan -a opengl -o terrain.filamat terrain.mat
+// Projeto Girassol — terrain.mat. Terreno e objetos (árvores, fauna, obras) com cor por vértice + detalhe procedural.
+// mode = 1: terreno (rocha em declives, neve acima de snowY, solo úmido); mode = 0: objetos (só variação e brilho foliar).
 material {
     name : GirassolTerrain,
     shadingModel : lit,
     requires : [ color ],
     parameters : [
         { type : float, name : wetness },
-        { type : float, name : grain }
+        { type : float, name : grain },
+        { type : float, name : snowY },
+        { type : float, name : mode }
     ],
     quality : default
 }
 
 fragment {
-    // Hash 2D barato para micro-variação (mesma família do grão de película do Lote 2).
     float hash12(vec2 p) {
         vec3 p3 = fract(vec3(p.xyx) * 0.1031);
         p3 += dot(p3, p3.yzx + 33.33);
         return fract((p3.x + p3.y) * p3.z);
     }
+    float vnoise(vec2 p) {
+        vec2 i = floor(p), f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), u.x), mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x), u.y);
+    }
+    float fbm(vec2 p) {
+        float a = 0.5, s = 0.0;
+        for (int i = 0; i < 4; i++) { s += a * vnoise(p); p = p * 2.03 + 17.0; a *= 0.5; }
+        return s;
+    }
     void material(inout MaterialInputs material) {
         prepareMaterial(material);
         vec4 c = getColor();
-        float n = hash12(getWorldPosition().xz * 3.7) - 0.5;
-        material.baseColor = vec4(c.rgb * (1.0 + materialParams.grain * 0.15 * n), 1.0);
-        // Solo molhado: escurece e fica mais especular (Lekner & Dorf 1988, simplificado).
-        material.baseColor.rgb *= mix(1.0, 0.65, materialParams.wetness);
-        material.roughness = mix(0.92, 0.35, materialParams.wetness);
+        vec3 wp = getWorldPosition();
+        float n1 = fbm(wp.xz * 2.3);
+        float n2 = fbm(wp.xz * 9.0 + 5.0);
+        vec3 col = c.rgb * (0.78 + 0.44 * n1) * (0.92 + 0.16 * n2 * materialParams.grain);
+        float rough = 0.9;
+        if (materialParams.mode > 0.5) {
+            vec3 n = normalize(getWorldGeometricNormalVector());
+            float slope = 1.0 - clamp(n.y, 0.0, 1.0);
+            vec3 rock = vec3(0.34, 0.31, 0.28) * (0.75 + 0.5 * fbm(wp.xz * 5.0));
+            col = mix(col, rock, smoothstep(0.10, 0.30, slope));
+            float snow = smoothstep(materialParams.snowY - 0.15, materialParams.snowY + 0.15, wp.y + 0.4 * (n1 - 0.5)) * (1.0 - smoothstep(0.25, 0.55, slope));
+            col = mix(col, vec3(0.92, 0.94, 0.98), snow);
+            rough = mix(0.95, 0.55, snow);
+            col *= mix(1.0, 0.62, materialParams.wetness);
+            rough = mix(rough, 0.35, materialParams.wetness * (1.0 - snow));
+        } else {
+            rough = 0.8;
+        }
+        // fogo: cor de brasa vira emissão
+        float fire = step(0.8, c.r) * step(c.g, 0.45) * step(c.b, 0.12);
+        material.baseColor = vec4(col, 1.0);
+        material.roughness = rough;
         material.metallic = 0.0;
+        if (fire > 0.5) material.emissive = vec4(1.0, 0.35, 0.05, 30000.0);   // só onde há fogo; o padrão (0) é sem emissão
     }
 }

@@ -43,6 +43,8 @@ public final class HubStressTest {
             check(ticks >= 0, name + ": catchUp>=0 f=" + f);
             String snap = NativeBridge.nativeSnapshotJson(h, 60, 30);
             check(balanced(snap), name + ": snapshot JSON f=" + f);
+            check(snap != null && snap.contains("\"populacao\":0,"), name + ": o mundo NÃO tem cidadãos (f=" + f + ")");
+            check(snap != null && snap.contains("\"estruturas\":{\"ocas\":0,\"casas\":0,"), name + ": nenhuma estrutura humana (f=" + f + ")");
             if (f % 2 == 0) { float[] l = NativeBridge.nativeMapLayers(h); check(l != null && l.length == side * side * 8, name + ": layers"); 
                 if (l != null) for (float v : l) if (!Float.isFinite(v)) { check(false, name + ": layers não finito"); break; } }
             check(balanced(NativeBridge.nativeObserverJson(h, 0.25)), name + ": observer");

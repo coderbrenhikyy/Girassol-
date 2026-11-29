@@ -1,4 +1,5 @@
-// Projeto Girassol v3.1.0 — water.mat (Lote 3). Água de rios/lagos com Fresnel de Schlick.
+// Projeto Girassol — water.mat. Água de rios, lagos e oceano: ondas animadas por normal, Fresnel (IBL reflete o céu),
+// transparência crescente em ângulos rasos.
 material {
     name : GirassolWater,
     shadingModel : lit,
@@ -12,13 +13,21 @@ material {
 
 fragment {
     void material(inout MaterialInputs material) {
-        prepareMaterial(material);
         vec3 p = getWorldPosition();
-        float wave = sin(p.x * 1.7 + materialParams.time) * cos(p.z * 1.3 - materialParams.time * 0.8);
+        float t = materialParams.time;
+        float a1 = p.x * 2.3 + t * 1.1, a2 = p.z * 3.1 - t * 0.9, a3 = (p.x + p.z) * 5.3 + t * 1.7, a4 = (p.x - p.z) * 7.9 - t * 2.3;
+        float dx = 2.3 * cos(a1) + 5.3 * 0.5 * cos(a3) + 7.9 * 0.25 * cos(a4);
+        float dz = 3.1 * cos(a2) + 5.3 * 0.5 * cos(a3) - 7.9 * 0.25 * cos(a4);
+        // as ondas somem com a distância (evita moiré/aliasing no oceano até o horizonte)
+        float dist = length(getWorldPosition() - getWorldCameraPosition());
+        float amp = 0.018 / (1.0 + dist * dist * 0.0009);
+        material.normal = normalize(vec3(-dx * amp, -dz * amp, 1.0));
+        prepareMaterial(material);
         float ndv = clamp(dot(getWorldGeometricNormalVector(), getWorldViewVector()), 0.0, 1.0);
-        float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);   // Schlick com F0 = 0.02 (água)
-        material.baseColor = vec4(materialParams.deepColor + 0.03 * wave, mix(0.65, 0.95, fresnel));
-        material.roughness = 0.08;
+        float fresnel = 0.02 + 0.98 * pow(1.0 - ndv, 5.0);
+        material.baseColor = vec4(materialParams.deepColor, mix(0.93, 1.0, fresnel));
+        material.roughness = 0.05;
         material.metallic = 0.0;
+        material.reflectance = 0.6;
     }
 }

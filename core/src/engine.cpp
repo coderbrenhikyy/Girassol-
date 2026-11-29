@@ -317,13 +317,10 @@ void Engine::orbitGraphicsCamera(float yawDelta, float pitchDelta, float zoomDel
     if (std::isfinite(pitchDelta)) gfxPitch_ = std::clamp(gfxPitch_ + pitchDelta, 0.18f, 1.38f);
     if (std::isfinite(zoomDelta)) gfxDistance_ *= girassol::dm::exp(-std::clamp(zoomDelta, -1.0f, 1.0f));
     const float side = static_cast<float>(world_->side());
-    gfxDistance_ = std::clamp(gfxDistance_, side * 0.75f, side * 4.0f);
+    gfxDistance_ = std::clamp(gfxDistance_, 6.0f, side * 4.0f);
 }
 
-bool Engine::renderGraphicsFrame() {
-    std::lock_guard lk(mu_);
-    if (!renderBackend_) return false;
-
+void Engine::composeFrame() {
     const std::int64_t tick = world_->tick();
     gfx::FrameData& frame = gfxFrameCache_;
     if (gfxFrameCacheTick_ != tick || frame.side != world_->side()) {
@@ -399,7 +396,48 @@ bool Engine::renderGraphicsFrame() {
     constexpr double kTau = 6.28318530717958647692;
     const double phase = kTau * static_cast<double>(tick % 24) / 24.0;
     frame.sunElevation = static_cast<float>(girassol::dm::sin(phase - 1.57079632679489661923));
-    return renderBackend_->render(frame);
+    fillAtmosphere(frame);
+}
+
+bool Engine::renderGraphicsFrame() {
+    std::lock_guard lk(mu_);
+    if (!renderBackend_) return false;
+    composeFrame();
+    return renderBackend_->render(gfxFrameCache_);
+}
+
+void Engine::fillAtmosphere(gfx::FrameData& frame) {
+    frame.hour = static_cast<float>(world_->hourOfDay());
+    frame.dayOfYear = static_cast<float>(world_->dayOfYear());
+    frame.latitudeDeg = static_cast<float>(world_->cfg.latitudeDeg);
+    double cloud = 0, precip = 0;
+    for (const auto& c : world_->cells_) { cloud += c.cloudFrac; precip += c.precipMmH; }
+    const double n = static_cast<double>(std::max<std::size_t>(1, world_->cells_.size()));
+    frame.cloudCover = static_cast<float>(std::clamp(cloud / n, 0.0, 1.0));
+    frame.precipitation = static_cast<float>(std::max(0.0, precip / n));
+    frame.humidity = static_cast<float>(std::clamp(world_->climate.meanRh, 0.0, 1.0));
+    frame.windMs = static_cast<float>(world_->climate.meanWind);
+    // linha de neve: onde a temperatura cai a 0 °C pelo gradiente adiabático ambiente
+    const double tC = world_->climate.meanT - 273.15;
+    frame.snowLine = tC > 0.0 ? static_cast<float>(std::max(300.0, tC / world_->climate.lapseRate)) : 0.0f;
+}
+
+bool Engine::attachHeadlessGraphics(int width, int height, const std::string& materialDir) {
+    std::lock_guard lk(mu_);
+    if (!gfx::filamentAvailable() || width <= 0 || height <= 0) return false;
+    if (!renderBackend_) renderBackend_ = gfx::createRenderBackend();
+    if (!renderBackend_) return false;
+    renderBackend_->setMaterialDir(materialDir);
+    if (!renderBackend_->attach(nullptr, width, height)) { renderBackend_->detach(); renderBackend_.reset(); return false; }
+    renderBackend_->applyPlan(gfxPlan_);
+    return true;
+}
+
+bool Engine::captureGraphics(std::vector<std::uint8_t>& rgba, int& width, int& height) {
+    std::lock_guard lk(mu_);
+    if (!renderBackend_) return false;
+    composeFrame();
+    return renderBackend_->capture(gfxFrameCache_, rgba, width, height);
 }
 
 std::string Engine::graphicsPlanJson(int thermalStatus, bool saver, const std::string& hw, const std::string& model, int hz) {

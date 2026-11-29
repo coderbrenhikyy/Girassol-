@@ -9,9 +9,12 @@
 #include "girassol/voice_ptbr.hpp"
 #include "girassol/world.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 #include <vector>
 
 namespace girassol {
@@ -76,6 +79,11 @@ public:
     void resizeGraphicsSurface(int width, int height);
     void detachGraphicsSurface();
     [[nodiscard]] bool renderGraphicsFrame();
+    /// Ferramentas/testes: superfície sem janela (swapchain headless) e captura RGBA8 do quadro (precisa de
+    /// GIRASSOL_GFX_BACKEND=vulkan|gles; senão o backend é NOOP e a captura devolve false).
+    bool attachHeadlessGraphics(int width, int height, const std::string& materialDir);
+    [[nodiscard]] bool captureGraphics(std::vector<std::uint8_t>& rgba, int& width, int& height);
+    void setGraphicsCamera(float yaw, float pitch, float distance) { std::lock_guard lk(mu_); gfxYaw_ = yaw; gfxPitch_ = std::clamp(pitch, 0.05f, 1.5f); gfxDistance_ = std::max(2.0f, distance); }
     void orbitGraphicsCamera(float yawDelta, float pitchDelta, float zoomDelta);
     /// Amostra térmica/energética → decisão do GirassolBiosphereController (fidelidade, cadência da cognição...).
     [[nodiscard]] std::string thermalSample(const mb::BiosphereInputs& in);
@@ -95,6 +103,8 @@ private:
     std::unique_ptr<World> world_;
     std::unique_ptr<Database> db_;
     std::unique_ptr<omega::GiraV10OmegaEngine> omega_;
+    void composeFrame();
+    void fillAtmosphere(gfx::FrameData& frame);
     gfx::GraphicsPlan gfxPlan_;
     gfx::FrameData gfxFrameCache_;
     std::int64_t gfxFrameCacheTick_ = -1;

@@ -90,7 +90,38 @@ struct FrameData {
     std::vector<std::uint8_t> structureKind; // 0 vazio, 1 oca, 2 casa
     float cameraX = 0, cameraY = 0, cameraZ = 0, targetX = 0, targetY = 0, targetZ = 0;
     float sunElevation = 0.5f;
+    // Atmosfera (preenchido pelo Engine a partir do clima do mundo)
+    float hour = 12.0f;                // hora local simulada [0,24)
+    float cloudCover = 0.0f;           // 0 céu limpo .. 1 encoberto
+    float precipitation = 0.0f;        // mm/h médio
+    float humidity = 0.5f;             // 0..1
+    float windMs = 2.0f;
+    float dayOfYear = 15.0f;
+    float latitudeDeg = -22.9f;
+    float snowLine = 1e9f;             // elevação [m] acima da qual o terreno recebe neve (1e9 = nunca)
 };
+
+/// Modelo de céu procedural (RGB linear relativo: 1.0 ≈ céu azul claro de meio-dia) — compartilhado por Filament
+/// (skybox/IBL), testes e ferramentas. Sem dependências além da libm.
+struct Vec3f { float x = 0, y = 0, z = 0; };
+struct SkySample { float r = 0, g = 0, b = 0; };
+struct SunState {
+    Vec3f dir;            // vetor unitário PARA o sol (y = cima, x = leste, z = sul)
+    float elevation = 0;  // sin(altitude) ∈ [-1,1]
+    float lux = 0;        // iluminância direta no solo (0 à noite)
+    float r = 1, g = 1, b = 1;   // cor (temperatura) da luz
+    bool moon = false;    // true: a "luz do sol" é o luar (direção oposta, fraca)
+};
+/// Posição do sol para a hora local (0..24) e dia do ano; latitude em graus (negativa = sul).
+[[nodiscard]] SunState sunForHour(double hour, double dayOfYear, double latitudeDeg, float cloudCover);
+/// Radiância do céu na direção d (unitária) — gradiente Rayleigh/Mie simplificado, crepúsculo, nuvens, estrelas.
+[[nodiscard]] SkySample skyRadiance(Vec3f d, const SunState& sun, float cloudCover, float humidity);
+/// Cor do horizonte (usada pela névoa de perspectiva aérea).
+[[nodiscard]] SkySample skyHorizon(const SunState& sun, float cloudCover, float humidity);
+/// Cubemap RGB float de lado `size` (6 faces consecutivas, ordem +X −X +Y −Y +Z −Z, convenção OpenGL).
+/// `irradiance`=true devolve a convolução com o lóbulo de cosseno (iluminação difusa ambiente, E/π).
+[[nodiscard]] std::vector<float> skyCubemap(int size, const SunState& sun, float cloudCover, float humidity, bool irradiance);
+
 class IRenderBackend {
 public:
     virtual ~IRenderBackend() = default;
@@ -104,6 +135,8 @@ public:
     virtual void setMaterialDir(const std::string& dir) { (void)dir; }
     /// Redimensiona a superfície (rotação/multi-janela). Padrão: ignorado.
     virtual void resize(int width, int height) { (void)width; (void)height; }
+    /// Ferramenta de teste: renderiza `f` e devolve a imagem RGBA8 (linha 0 = topo). false se não suportado (Null/NOOP).
+    virtual bool capture(const FrameData& f, std::vector<std::uint8_t>& rgba, int& width, int& height) { (void)f; (void)rgba; (void)width; (void)height; return false; }
 };
 /// Filament se compilado com GIRASSOL_WITH_FILAMENT; caso contrário um backend nulo que só valida dados.
 [[nodiscard]] std::unique_ptr<IRenderBackend> createRenderBackend();

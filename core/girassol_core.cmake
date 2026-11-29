@@ -30,7 +30,8 @@ add_library(girassol_core STATIC
   ${GIRASSOL_CORE_DIR}/src/omega_strata.cpp
   ${GIRASSOL_CORE_DIR}/src/omega_science.cpp
   ${GIRASSOL_CORE_DIR}/src/omega_senses.cpp
-  ${GIRASSOL_CORE_DIR}/src/omega_engine.cpp)
+  ${GIRASSOL_CORE_DIR}/src/omega_engine.cpp
+  ${GIRASSOL_CORE_DIR}/src/sky.cpp)
 target_include_directories(girassol_core PUBLIC ${GIRASSOL_CORE_DIR}/include)
 target_compile_features(girassol_core PUBLIC cxx_std_20)
 # Determinismo bit a bit ARM64 x x86-64: proíbe fusão FMA (vale também no build Android, que reutiliza este arquivo)
