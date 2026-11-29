@@ -18,15 +18,18 @@ internal fun World3DViewport(modifier: Modifier = Modifier) {
         factory = { context ->
             SurfaceView(context).apply {
                 holder.addCallback(object : SurfaceHolder.Callback {
-                    override fun surfaceCreated(holder: SurfaceHolder) = Unit
+                    // Uma superfície = um attach (criar o engine do Filament é caro); mudanças de tamanho só redimensionam.
+                    private var attached = false
+                    override fun surfaceCreated(holder: SurfaceHolder) { attached = false }
 
                     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                        if (holder.surface.isValid && width > 0 && height > 0) {
-                            SimulationHub.attachGraphicsSurface(holder.surface, width, height)
-                        }
+                        if (!holder.surface.isValid || width <= 0 || height <= 0) return
+                        if (!attached) { attached = true; SimulationHub.attachGraphicsSurface(holder.surface, width, height) }
+                        else SimulationHub.resizeGraphicsSurface(width, height)
                     }
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
+                        attached = false
                         SimulationHub.detachGraphicsSurface()
                     }
                 })
