@@ -46,13 +46,13 @@ half3 highs(half3 c) { return c * smoothstep(0.55, 1.0, luma(c)); }
 half4 main(float2 xy) {
     half4 base = content.eval(xy);
     half3 glow = half3(0.0);
-    for (int i = 0; i < 8; i++) {
-        float a = float(i) * 0.7853982;
+    for (int i = 0; i < 4; i++) {
+        float a = float(i) * 1.5707964 + 0.7853982;
         float2 o = float2(cos(a), sin(a));
         glow += highs(content.eval(xy + o * 5.0).rgb);
         glow += highs(content.eval(xy + o * 13.0).rgb) * 0.5;
     }
-    glow /= 12.0;
+    glow /= 6.0;
     half3 col = base.rgb + glow * bloom + glow * half3(1.0, 0.32, 0.12) * halation;
     // sombras densas: curva de toe suave, preserva preto absoluto (OLED)
     half3 toe = col * col * (3.0 - 2.0 * col);
@@ -72,7 +72,8 @@ half4 main(float2 xy) {
 fun FilmLook(params: FilmParams, modifier: Modifier = Modifier, content: @Composable BoxScope.() -> Unit) {
     var time by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(params.enabled) {
-        if (params.enabled) while (true) withFrameNanos { time = (it % 1_000_000_000_000L) / 1e9f }
+        // Grão a ~12 quadros/s (como película de 12 fps): reduz a carga de GPU e a temperatura em relação a 60 quadros/s.
+        if (params.enabled) while (true) { withFrameNanos { time = (it % 1_000_000_000_000L) / 1e9f }; kotlinx.coroutines.delay(80) }
     }
     if (!params.enabled) { Box(modifier, content = content); return }
     if (Build.VERSION.SDK_INT >= 33) {
@@ -83,7 +84,7 @@ fun FilmLook(params: FilmParams, modifier: Modifier = Modifier, content: @Compos
             drawContent()
             drawRect(Brush.radialGradient(listOf(Color.Transparent, Color(0x66000000)), center = center, radius = size.maxDimension * 0.75f))
             val rnd = Random((time * 24).toInt())
-            val count = (size.width * size.height / 900f * params.grain).toInt().coerceIn(0, 6000)
+            val count = (size.width * size.height / 3000f * params.grain).toInt().coerceIn(0, 1200)
             repeat(count) {
                 val v = rnd.nextFloat()
                 drawRect(Color(v, v, v, 0.05f), Offset(rnd.nextFloat() * size.width, rnd.nextFloat() * size.height), Size(1.5f, 1.5f))

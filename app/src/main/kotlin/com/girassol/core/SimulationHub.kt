@@ -32,7 +32,13 @@ import com.girassol.world.OmegaState
 import com.girassol.world.PoseState
 import com.girassol.world.TermicoState
 import com.girassol.world.WorldState
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.withContext
+import java.util.concurrent.Executors
+import com.girassol.world.MapLayers
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -42,7 +48,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -72,6 +77,16 @@ data class HubState(
     val llmStatus: String = "",
     val graphics3dReady: Boolean = false,
     val graphics3dError: String? = null,
+    /** Camadas do terreno para o mapa 2D (sempre disponível, não depende de GPU/driver). */
+    val layers: MapLayers? = null,
+    /** O 3D (Filament) é opcional: começa desligado; se um crash nativo ocorrer com ele ligado, fica bloqueado. */
+    val gfx3dEnabled: Boolean = false,
+    val gfx3dBlocked: Boolean = false,
+    /** Relatório do último crash (Kotlin) para exibição ao usuário. */
+    val crashReport: String? = null,
+    val starting: Boolean = true,
+    /** Resultado da última gravação/restauração do checkpoint TLV, para a UI. */
+    val tlvMessage: String? = null,
 )
 
 /** Sub-painéis da aba Mundo (ferramentas de observação/ciência/manipulação; nunca no GiraOS). */
@@ -85,7 +100,13 @@ object MundoPanel {
 }
 
 object SimulationHub {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val handler = CoroutineExceptionHandler { _, e -> CrashGuard.report("Corrotina do SimulationHub", e) }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + handler)
+    // Filament exige uso na mesma thread de criação (contexto EGL/driver): toda chamada gráfica passa por esta thread.
+    private val gfxDispatcher = Executors.newSingleThreadExecutor { r -> Thread(r, "girassol-gfx") }.asCoroutineDispatcher()
+    private val gfxScope = CoroutineScope(SupervisorJob() + gfxDispatcher + handler)
+    @Volatile private var surfaceAlive = false
+    private var consecutiveFailures = 0
     private val lock = Mutex()
     private var world: NativeWorld? = null
     private var loop: Job? = null
@@ -103,37 +124,91 @@ object SimulationHub {
     const val FRAME_MS = 250L
     const val MAX_TICKS_PER_FRAME = 48
 
-    fun ensureStarted(ctx: Context) {
+    /** Somente testes de interface (Robolectric): injeta um estado sem iniciar o núcleo nativo. */
+    @Volatile internal var testMode = false
+    internal fun setStateForTest(s: HubState) { _state.value = s }
+
+    @Synchronized fun ensureStarted(ctx: Context) {
+        if (testMode) return
         if (loop != null) return
-        if (!NativeBridge.loaded) {
-            _state.value = HubState(error = "Biblioteca nativa indisponível: ${NativeBridge.loadError}")
-            return
-        }
         val app = ctx.applicationContext
         appCtx = app
+        CrashGuard.install(app)
+        val blocked = CrashGuard.gfx3dBlocked(app)
+        val wanted = app.getSharedPreferences("girassol", Context.MODE_PRIVATE).getBoolean("gfx3d", false)
+        _state.value = _state.value.copy(
+            crashReport = CrashGuard.lastReport(app), gfx3dBlocked = blocked, gfx3dEnabled = wanted && !blocked,
+        )
+        if (!NativeBridge.loaded) {
+            _state.value = _state.value.copy(starting = false, error = "Biblioteca nativa indisponível neste aparelho: ${NativeBridge.loadError}")
+            return
+        }
+        selectGraphicsBackend(app)
         renderMaterialDir = prepareFilamentMaterials(app)
         loop = scope.launch {
-            lock.withLock {
-                val profile = deviceProfile(app)
-                val plan = NativeBridge.nativePlanTier(profile.totalRamBytes, profile.availRamBytes, profile.bigCores, profile.perfFactor, profile.lowMemory) ?: ""
-                val w = NativeWorld(System.currentTimeMillis() / 86_400_000L, profile)
-                val dir = app.filesDir
-                runCatching { w.openDb(File(dir, "girassol.db").absolutePath) }
-                // Modelo GGUF estritamente externo ao APK: <filesDir>/models/*.gguf, escolhido no nativo pelo tier
-                // de RAM (2/4/8/12 GB+). Sem nenhum .gguf utilizável, o fallback simbólico determinístico assume.
-                val models = File(dir, "models").apply { mkdirs() }
-                val llm = runCatching { w.autoloadModel(models.absolutePath, profile.bigCores.coerceIn(1, 4)) }.getOrNull()
-                _state.value = _state.value.copy(llmStatus = llm ?: "")
-                w.setTimeScale(_state.value.timeScale)
-                world = w
-                _state.value = _state.value.copy(plan = plan)
+            try {
+                lock.withLock {
+                    val profile = deviceProfile(app)
+                    val plan = NativeBridge.nativePlanTier(profile.totalRamBytes, profile.availRamBytes, profile.bigCores, profile.perfFactor, profile.lowMemory) ?: ""
+                    val w = NativeWorld(System.currentTimeMillis() / 86_400_000L, profile)
+                    if (!w.isOpen) throw IllegalStateException("O núcleo nativo não conseguiu criar o mundo (memória insuficiente?)")
+                    val dir = app.filesDir
+                    runCatching { w.openDb(File(dir, "girassol.db").absolutePath) }
+                    // Modelo GGUF estritamente externo ao APK: <filesDir>/models/*.gguf, escolhido no nativo pelo tier
+                    // de RAM (2/4/8/12 GB+). Sem nenhum .gguf utilizável, o fallback simbólico determinístico assume.
+                    val models = File(dir, "models").apply { mkdirs() }
+                    val llm = runCatching { w.autoloadModel(models.absolutePath, profile.bigCores.coerceIn(1, 4)) }.getOrNull()
+                    _state.value = _state.value.copy(llmStatus = llm ?: "")
+                    w.setTimeScale(_state.value.timeScale)
+                    world = w
+                    _state.value = _state.value.copy(plan = plan, starting = false)
+                }
+            } catch (t: Throwable) {
+                CrashGuard.report("Falha ao iniciar o mundo", t)
+                loop = null
+                _state.value = _state.value.copy(starting = false, error = "Não foi possível iniciar o mundo: ${t.message ?: t.javaClass.simpleName}")
+                return@launch
             }
             lastMs = SystemClock.elapsedRealtime()
             while (isActive) {
-                frame()
+                try {
+                    frame()
+                    consecutiveFailures = 0
+                } catch (c: kotlinx.coroutines.CancellationException) {
+                    throw c
+                } catch (t: Throwable) {
+                    // Um quadro defeituoso nunca derruba o app: registra, espera e tenta de novo; só mostra erro se persistir.
+                    CrashGuard.report("Quadro da simulação", t)
+                    if (++consecutiveFailures >= 20) {
+                        _state.value = _state.value.copy(error = "A simulação falhou repetidamente: ${t.message ?: t.javaClass.simpleName}")
+                        consecutiveFailures = 0
+                    }
+                }
                 delay(FRAME_MS)
             }
         }
+    }
+
+    /** Escolhe o backend gráfico do Filament: OpenGL ES por padrão; Vulkan só em aparelhos recentes com Vulkan 1.1. */
+    private fun selectGraphicsBackend(ctx: Context) {
+        val pm = ctx.packageManager
+        val vulkan11 = Build.VERSION.SDK_INT >= 30 && pm.hasSystemFeature(android.content.pm.PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, 0x401000)
+        val prefs = ctx.getSharedPreferences("girassol", Context.MODE_PRIVATE)
+        val allowVulkan = prefs.getBoolean("gfx_vulkan", false) && vulkan11
+        runCatching { android.system.Os.setenv("GIRASSOL_GFX_BACKEND", if (allowVulkan) "vulkan" else "gles", true) }
+    }
+
+    fun clearCrashReport() {
+        appCtx?.let { CrashGuard.clearReport(it) }
+        _state.value = _state.value.copy(crashReport = null)
+    }
+
+    /** Liga/desliga o viewport 3D. Ligar explicitamente reabilita o 3D mesmo após um crash nativo anterior. */
+    fun setGraphics3d(on: Boolean) {
+        val ctx = appCtx ?: return
+        ctx.getSharedPreferences("girassol", Context.MODE_PRIVATE).edit().putBoolean("gfx3d", on).apply()
+        if (on) CrashGuard.gfx3dReenable(ctx)
+        _state.value = _state.value.copy(gfx3dEnabled = on, gfx3dBlocked = false, graphics3dError = null, graphics3dReady = if (on) _state.value.graphics3dReady else false)
     }
 
     private suspend fun frame() = lock.withLock {
@@ -166,6 +241,9 @@ object SimulationHub {
         val js = w.snapshot(60, 30)
         val parsed = js?.let { runCatching { WorldState.parse(it) }.getOrNull() }
 
+        // 3b) Camadas do terreno para o mapa 2D (a cada 2 quadros).
+        val layers = if (n % 2L == 0L) w.layers()?.let { arr -> runCatching { MapLayers(w.side(), arr) }.getOrNull() } else null
+
         // 4) Câmera observadora (mola criticamente amortecida, L10) a cada quadro.
         val obs = w.observer(dt.coerceIn(0.0, 2.0))?.let { runCatching { ObservadorState.parse(it) }.getOrNull() }
 
@@ -185,7 +263,7 @@ object SimulationHub {
 
         val cur = _state.value   // mudanças de UI feitas durante o quadro (painel, vigília) prevalecem
         _state.value = cur.copy(
-            world = parsed ?: cur.world, lastTicks = ticks,
+            world = parsed ?: cur.world, lastTicks = ticks, layers = layers ?: cur.layers,
             reading = s.reading, thermal = s.thermal, graphics = s.graphics, tlvBytes = s.tlvBytes,
             observer = obs ?: cur.observer, omega = omega ?: cur.omega, cognition = cognition ?: cur.cognition,
             pose = pose ?: cur.pose, microscope = micro ?: cur.microscope,
@@ -213,14 +291,20 @@ object SimulationHub {
     }
 
     fun attachGraphicsSurface(surface: Surface, width: Int, height: Int) {
-        scope.launch {
+        val ctx = appCtx ?: return
+        if (!_state.value.gfx3dEnabled) return
+        surfaceAlive = true
+        gfxScope.launch {
             lock.withLock {
                 val native = world ?: return@withLock
-                val dir = renderMaterialDir ?: appCtx?.let { prepareFilamentMaterials(it) }.orEmpty()
+                if (!surfaceAlive || !surface.isValid) return@withLock
+                val dir = renderMaterialDir ?: prepareFilamentMaterials(ctx)
+                CrashGuard.gfx3dMarkStart(ctx)           // se o driver derrubar o processo, o 3D se desliga no próximo início
                 val ok = runCatching { native.attachGraphics(surface, width, height, dir) }.getOrDefault(false)
+                if (!ok) CrashGuard.gfx3dMarkStop(ctx)
                 _state.value = _state.value.copy(
                     graphics3dReady = ok,
-                    graphics3dError = if (ok) null else "Filament 3D indisponível neste APK. Recompile com GIRASSOL_WITH_FILAMENT=ON e os materiais .filamat."
+                    graphics3dError = if (ok) null else "O 3D não está disponível neste aparelho; o mapa 2D continua funcionando."
                 )
                 if (ok) startGraphicsLoopLocked()
             }
@@ -229,32 +313,36 @@ object SimulationHub {
 
     private fun startGraphicsLoopLocked() {
         if (graphicsLoop?.isActive == true) return
-        graphicsLoop = scope.launch {
-            while (isActive) {
-                lock.withLock { world?.renderGraphics() }
+        graphicsLoop = gfxScope.launch {
+            while (isActive && surfaceAlive) {
+                try { lock.withLock { if (surfaceAlive) world?.renderGraphics() } } catch (c: kotlinx.coroutines.CancellationException) { throw c } catch (t: Throwable) { CrashGuard.report("Render 3D", t); break }
                 delay(16L)
             }
         }
     }
 
     fun resizeGraphicsSurface(width: Int, height: Int) {
-        scope.launch { lock.withLock { world?.resizeGraphics(width, height) } }
+        gfxScope.launch { lock.withLock { if (surfaceAlive) world?.resizeGraphics(width, height) } }
     }
 
+    /** Assíncrono de propósito: nunca bloqueia a thread principal (antes um runBlocking aqui causava ANR ao rolar a lista). */
     fun detachGraphicsSurface() {
-        // SurfaceHolder.Callback.surfaceDestroyed deve liberar o ANativeWindow antes de a Surface morrer.
-        runBlocking {
+        surfaceAlive = false          // o laço de render para antes do próximo quadro
+        val ctx = appCtx
+        gfxScope.launch {
             lock.withLock {
                 graphicsLoop?.cancel()
                 graphicsLoop = null
-                world?.detachGraphics()
+                runCatching { world?.detachGraphics() }
                 _state.value = _state.value.copy(graphics3dReady = false)
             }
+            ctx?.let { CrashGuard.gfx3dMarkStop(it) }
         }
     }
 
     fun orbitGraphicsCamera(yaw: Float, pitch: Float, zoom: Float = 0f) {
-        scope.launch { lock.withLock { world?.orbitGraphics(yaw, pitch, zoom) } }
+        if (!surfaceAlive) return
+        gfxScope.launch { lock.withLock { if (surfaceAlive) world?.orbitGraphics(yaw, pitch, zoom) } }
     }
 
     // ------------------------------------------------------------ Lote 3: aba Mundo
@@ -300,11 +388,26 @@ object SimulationHub {
             lock.withLock {
                 val w = world ?: return@withLock
                 val dir = appCtx?.filesDir ?: return@withLock
-                runCatching { w.tlvSave(File(dir, "girassol.tlv").absolutePath) }
-                _state.value = _state.value.copy(tlvBytes = w.tlvSize())
+                val ok = runCatching { w.tlvSave(File(dir, "girassol.tlv").absolutePath) }.getOrDefault(false)
+                _state.value = _state.value.copy(tlvBytes = w.tlvSize(), tlvMessage = if (ok) "Checkpoint gravado em girassol.tlv." else "Falha ao gravar o checkpoint.")
             }
         }
     }
+
+    /** Restaura o checkpoint binário (girassol.tlv). Carga inválida não altera o mundo (garantia do núcleo). */
+    fun loadTlv() {
+        scope.launch {
+            lock.withLock {
+                val w = world ?: return@withLock
+                val f = File(appCtx?.filesDir ?: return@withLock, "girassol.tlv")
+                val ok = f.isFile && runCatching { w.tlvLoad(f.absolutePath) }.getOrDefault(false)
+                _state.value = _state.value.copy(tlvMessage = if (ok) "Checkpoint restaurado (${f.length()} bytes)." else if (!f.isFile) "Nenhum checkpoint gravado ainda." else "Checkpoint inválido: o mundo atual foi mantido.")
+            }
+        }
+    }
+
+    /** Renderiza áudio procedural do mundo (até 2 s por chamada). */
+    suspend fun renderAudio(frames: Int, rate: Int): ShortArray? = lock.withLock { world?.audio(frames, rate) }
 
     private fun readThermal(ctx: Context): ThermalReading {
         val bat: Intent? = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -374,19 +477,33 @@ object SimulationHub {
     fun trim(level: Int) { scope.launch { lock.withLock { world?.trim(level) } } }
 
     /** Encerramento ordenado: para o laço, grava tudo e libera o handle exatamente uma vez. */
-    fun shutdown() {
+    fun shutdown(reason: String? = "Simulação encerrada.") {
+        scope.launch { shutdownNow(reason) }
+    }
+
+    private suspend fun shutdownNow(reason: String?) {
         val j = loop
         loop = null
+        j?.cancelAndJoin()
+        lock.withLock {
+            surfaceAlive = false
+            graphicsLoop?.cancel()
+            graphicsLoop = null
+            runCatching { world?.detachGraphics() }
+            appCtx?.let { CrashGuard.gfx3dMarkStop(it) }
+            runCatching { world?.flush() }
+            world?.close()
+            world = null
+        }
+        _state.value = _state.value.copy(world = null, layers = null, graphics3dReady = false, starting = false, error = reason)
+    }
+
+    /** Reinicia o mundo (botão "Reiniciar" depois de um erro ou do "Encerrar" da notificação). */
+    fun restart(ctx: Context) {
         scope.launch {
-            j?.cancel()
-            lock.withLock {
-                graphicsLoop?.cancel()
-                graphicsLoop = null
-                world?.detachGraphics()
-                world?.flush()
-                world?.close()
-                world = null
-            }
+            shutdownNow(null)
+            _state.value = _state.value.copy(error = null, starting = true)
+            ensureStarted(ctx)
         }
     }
 

@@ -21,6 +21,7 @@ class SimulationService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        com.girassol.core.CrashGuard.install(this)
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= 26) {
             nm.createNotificationChannel(NotificationChannel(CHANNEL, "Simulação Girassol", NotificationManager.IMPORTANCE_LOW))
@@ -43,10 +44,18 @@ class SimulationService : Service() {
             .addAction(Notification.Action.Builder(null, "Encerrar", stop).build())
             .setOngoing(true)
             .build()
-        if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        else startForeground(NOTIF_ID, n)
+        try {
+            if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            else startForeground(NOTIF_ID, n)
+        } catch (t: Throwable) {
+            // Android 12+ proíbe iniciar serviço em primeiro plano em segundo plano (restart do START_STICKY, por ex.):
+            // o app continua funcionando pela UI; o serviço apenas não é promovido.
+            com.girassol.core.CrashGuard.report("startForeground recusado", t)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         SimulationHub.ensureStarted(this)
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onTrimMemory(level: Int) {

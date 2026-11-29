@@ -99,6 +99,8 @@ jobs:
           mkdir -p build-jni/classes
           javac -encoding UTF-8 -d build-jni/classes hosttest/java/com/girassol/core/*.java
           java -Xcheck:jni -Dgirassol.jni.path="$PWD/build-jni/libgirassol_jni.so" -cp build-jni/classes com.girassol.core.HostBridgeTest
+      - name: Estresse do laço do app (2/4/8/12 GB, eventos, trim, catch-up)
+        run: java -Xcheck:jni -Dgirassol.jni.path="$PWD/build-jni/libgirassol_jni.so" -cp build-jni/classes com.girassol.core.HubStressTest 400
 
   nativo-real:
     name: Backends reais · llama.cpp + Filament (host)

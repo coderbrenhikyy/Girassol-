@@ -401,7 +401,11 @@ internal fun LazyListScope.graphicsPanel(hub: HubState, vm: WorldViewModel) {
     item {
         Section("Estado binário determinístico (TLV + CRC32)") {
             Line("tamanho do último estado: ${if (hub.tlvBytes > 0) "${hub.tlvBytes} bytes" else "—"} · complementa o SQLite WAL", Oled.Muted)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { Chip("Gravar girassol.tlv") { vm.saveTlv() } }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Chip("Gravar girassol.tlv") { vm.saveTlv() }
+                Chip("Restaurar checkpoint") { vm.loadTlv() }
+            }
+            hub.tlvMessage?.let { Line(it, Oled.Sun) }
         }
     }
 }

@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.girassol.core.HubState
 import com.girassol.core.NativeWorld
 import com.girassol.core.SimulationHub
+import com.girassol.voice.AmbientAudio
 import com.girassol.voice.VoicePlayer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,6 +24,9 @@ class WorldViewModel(app: Application) : AndroidViewModel(app) {
     val detail: StateFlow<CidadaoDetalhe?> = _detail.asStateFlow()
 
     private val voice = VoicePlayer(app)
+    private val ambient = AmbientAudio()
+    private val _ambientOn = MutableStateFlow(false)
+    val ambientOn: StateFlow<Boolean> = _ambientOn.asStateFlow()
     @Volatile private var lastSpokenTick = -1L
 
     init {
@@ -40,13 +44,15 @@ class WorldViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun togglePause() = SimulationHub.setRunning(!hub.value.running)
+    fun toggleAmbient() { _ambientOn.value = !_ambientOn.value; ambient.setOn(_ambientOn.value) }
+    fun loadTlv() = SimulationHub.loadTlv()
     fun toggleVoice() { _voiceOn.value = !_voiceOn.value }
     fun setTimeScale(v: Double) = SimulationHub.setTimeScale(v)
     fun forceEvent(type: Int) = SimulationHub.forceEvent(type, defaultIntensity(type))
     fun openCitizen(id: Int) { viewModelScope.launch { _detail.value = SimulationHub.detail(id) } }
     fun closeCitizen() { _detail.value = null }
     fun onTrimMemory(level: Int) = SimulationHub.trim(level)
-    fun onBackground() = SimulationHub.flush()
+    fun onBackground() { SimulationHub.flush(); if (_ambientOn.value) { _ambientOn.value = false; ambient.setOn(false) } }
     // Lote 3 — aba Mundo (observação, ciência e manipulação; nunca GiraOS)
     fun setMundoPanel(p: Int) = SimulationHub.setMundoPanel(p)
     fun toggleVigil() = SimulationHub.setSilentVigil(!hub.value.vigil)
@@ -56,10 +62,14 @@ class WorldViewModel(app: Application) : AndroidViewModel(app) {
     fun sampleMicroscope(type: Int, magnification: Double) = SimulationHub.sampleMicroscope(type, magnification)
     fun toggleMicroscope() = SimulationHub.toggleMicroscopeRunning()
     fun saveTlv() = SimulationHub.saveTlv()
+    fun setGraphics3d(on: Boolean) = SimulationHub.setGraphics3d(on)
+    fun dismissCrashReport() = SimulationHub.clearCrashReport()
+    fun restart() = SimulationHub.restart(getApplication())
 
     override fun onCleared() {
         SimulationHub.onNewLine = null
         voice.close()
+        ambient.close()
     }
 
     companion object {

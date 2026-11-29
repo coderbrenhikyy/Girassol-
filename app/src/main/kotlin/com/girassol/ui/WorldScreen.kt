@@ -8,6 +8,7 @@
 package com.girassol.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -91,30 +92,37 @@ internal fun f(v: Double, d: Int = 1) = String.format(Locale.ROOT, "%.${d}f", v)
 fun GirassolApp(vm: WorldViewModel) {
     val hub by vm.hub.collectAsStateWithLifecycle()
     val voiceOn by vm.voiceOn.collectAsStateWithLifecycle()
+    val ambientOn by vm.ambientOn.collectAsStateWithLifecycle()
     val detail by vm.detail.collectAsStateWithLifecycle()
     var tab by rememberSaveable { mutableIntStateOf(0) }
     var presetIdx by rememberSaveable { mutableIntStateOf(0) }
-    var filmOn by rememberSaveable { mutableStateOf(true) }
+    var filmOn by rememberSaveable { mutableStateOf(false) }   // opt-in: o shader de película cobre a tela inteira e pesa na GPU
     var grain by rememberSaveable { mutableStateOf(0.55f) }
     var halation by rememberSaveable { mutableStateOf(0.45f) }
     val preset = TypePreset.entries[presetIdx.coerceIn(0, TypePreset.entries.size - 1)]
 
     GirassolTheme(preset) {
-        Box(Modifier.fillMaxSize().clip(androidx.compose.foundation.shape.RoundedCornerShape(0.dp))) {
+        Box(Modifier.fillMaxSize().background(Oled.Black)) {
             FilmLook(FilmParams(enabled = filmOn, grain = grain, halation = halation), Modifier.fillMaxSize()) {
                 Box(Modifier.fillMaxSize().padding(horizontal = 12.dp).statusBarsPadding()) {
                     val w = hub.world
                     when {
                         tab == 5 -> GiraOsScreen(w)
-                        hub.error != null -> Text(hub.error ?: "", color = Oled.Danger, modifier = Modifier.padding(top = 24.dp))
-                        w == null -> Text("Gerando mundo: mata nativa em terreno vazio...", modifier = Modifier.padding(top = 24.dp))
+                        hub.error != null -> StatusCard(
+                            "Algo impediu o mundo de rodar", hub.error ?: "", Oled.Danger, "Reiniciar o mundo", vm::restart,
+                        )
+                        w == null -> StatusCard(
+                            "Gerando o mundo", "Mata nativa em terreno vazio: solo, clima, fauna e patógenos sendo semeados. Isto leva alguns segundos na primeira vez.",
+                            Oled.Sun, null, null, loading = true,
+                        )
                         else -> LazyColumn(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
-                            contentPadding = PaddingValues(top = 8.dp, bottom = 120.dp),
+                            contentPadding = PaddingValues(top = 8.dp, bottom = 100.dp),
                         ) {
+                            hub.crashReport?.let { r -> item { CrashBanner(r, vm::dismissCrashReport) } }
                             item { Header(w, hub) }
                             when (tab) {
-                                0 -> worldTab(w, hub, voiceOn, vm, preset, { presetIdx = it }, filmOn, { filmOn = it }, grain, { grain = it }, halation, { halation = it })
+                                0 -> worldTab(w, hub, voiceOn, ambientOn, vm, preset, { presetIdx = it }, filmOn, { filmOn = it }, grain, { grain = it }, halation, { halation = it })
                                 1 -> citizensTab(w, vm)
                                 2 -> natureTab(w)
                                 3 -> healthTab(w)
@@ -131,17 +139,46 @@ fun GirassolApp(vm: WorldViewModel) {
 }
 
 @Composable
+private fun StatusCard(title: String, body: String, accent: Color, action: String?, onAction: (() -> Unit)?, loading: Boolean = false) {
+    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        Glass(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(title, style = MaterialTheme.typography.headlineSmall, color = accent)
+                if (loading) androidx.compose.material3.CircularProgressIndicator(color = accent)
+                Text(body, style = MaterialTheme.typography.bodyMedium, color = Oled.Text)
+                if (action != null && onAction != null) Chip(action, true, onAction)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CrashBanner(report: String, onDismiss: () -> Unit) {
+    Section("O app encontrou um erro na última execução") {
+        Line("O erro foi contido e registrado. Se persistir, envie este trecho ao desenvolvedor:", Oled.Muted)
+        Line(report.lines().take(6).joinToString("\n"), Oled.Danger)
+        Chip("Dispensar", false, onDismiss)
+    }
+}
+
+@Composable
 private fun PillBar(selected: Int, onSelect: (Int) -> Unit, modifier: Modifier) {
-    Glass(modifier.height(56.dp), shape = PillShape, strength = 1.2f) {
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp).align(Alignment.Center), verticalAlignment = Alignment.CenterVertically) {
-            TABS.forEachIndexed { i, t ->
-                val on = i == selected
-                Box(
-                    Modifier.clip(PillShape).clickable { onSelect(i) }
-                        .then(if (on) Modifier.padding(0.dp) else Modifier)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    Text(t, style = MaterialTheme.typography.labelMedium, color = if (on) Oled.Sun else Oled.Muted, fontWeight = if (on) FontWeight.Bold else FontWeight.Normal)
+    // Barra opaca (o conteúdo que rola por baixo não pode vazar sobre os rótulos) e limitada à largura da tela.
+    Box(modifier.fillMaxWidth().padding(horizontal = 12.dp).height(56.dp).clip(PillShape).background(Color(0xF2101012))) {
+        Glass(Modifier.fillMaxSize(), shape = PillShape, strength = 1.0f) {
+            Row(
+                Modifier.fillMaxSize().horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                TABS.forEachIndexed { i, t ->
+                    val on = i == selected
+                    Box(
+                        Modifier.clip(PillShape).background(if (on) Color(0x33F2B33D) else Color.Transparent)
+                            .clickable { onSelect(i) }.padding(horizontal = 7.dp, vertical = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(t, style = MaterialTheme.typography.labelSmall, maxLines = 1, softWrap = false, color = if (on) Oled.Sun else Oled.Text, fontWeight = if (on) FontWeight.Bold else FontWeight.Normal)
+                    }
                 }
             }
         }
@@ -173,7 +210,7 @@ internal fun Line(text: String, color: Color = Oled.Text) = Text(text, style = M
 @Composable
 internal fun Chip(label: String, on: Boolean = false, onClick: () -> Unit) {
     Glass(Modifier.clip(PillShape).clickable(onClick = onClick), shape = PillShape, tint = if (on) Oled.Sun else Color.White, strength = if (on) 1.3f else 0.8f) {
-        Text(label, style = MaterialTheme.typography.labelMedium, color = if (on) Oled.Sun else Oled.Text, modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+        Text(label, style = MaterialTheme.typography.labelMedium, color = if (on) Oled.Sun else Oled.Text, modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp))
     }
 }
 
@@ -199,12 +236,13 @@ private fun LazyListScope.aestheticsSection(
             Line("Granulação ${f(grain.toDouble(), 2)}", Oled.Muted); Slider(grain, setGrain, valueRange = 0f..1f)
             Line("Halation ${f(halation.toDouble(), 2)}", Oled.Muted); Slider(halation, setHalation, valueRange = 0f..1f)
             if (hub.plan.isNotEmpty()) Line(hub.plan.take(240), Oled.Muted)
+            if (hub.llmStatus.isNotEmpty()) Line("Modelo local: ${hub.llmStatus.take(240)}", Oled.Muted)
         }
     }
 }
 
 private fun LazyListScope.worldTab(
-    w: WorldState, hub: HubState, voiceOn: Boolean, vm: WorldViewModel,
+    w: WorldState, hub: HubState, voiceOn: Boolean, ambientOn: Boolean, vm: WorldViewModel,
     preset: TypePreset, setPreset: (Int) -> Unit, filmOn: Boolean, setFilm: (Boolean) -> Unit,
     grain: Float, setGrain: (Float) -> Unit, halation: Float, setHalation: (Float) -> Unit,
 ) {
@@ -221,15 +259,28 @@ private fun LazyListScope.worldTab(
         else -> Unit
     }
     item {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Mundo tridimensional", style = MaterialTheme.typography.titleMedium, color = Oled.Sun)
-            World3DViewport(Modifier.fillMaxWidth().height(320.dp))
-            when {
-                hub.graphics3dError != null -> Line(hub.graphics3dError, Oled.Danger)
-                !hub.graphics3dReady -> Line("Inicializando terreno 3D no Google Filament…", Oled.Muted)
-                else -> Line("Arraste para orbitar · pinça para aproximar ou afastar", Oled.Muted)
-            }
+        Section("Mapa do mundo") {
+            val l = hub.layers
+            if (l == null) Line("Carregando o terreno…", Oled.Muted)
+            else WorldMap(w, l, hub.observer) { x, y -> if (!hub.vigil) vm.cameraFree(x, y) }
+            Line("Toque no mapa para mover a câmera observadora · círculo dourado = foco · ponto branco = câmera", Oled.Muted)
             Line("Biosfera sem população inicial · ${w.estruturas.ocas + w.estruturas.casas} estruturas humanas", Oled.Muted)
+        }
+    }
+    item {
+        Section("Vista 3D (Google Filament)") {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Chip(if (hub.gfx3dEnabled) "3D ligado" else "Ligar 3D", hub.gfx3dEnabled) { vm.setGraphics3d(!hub.gfx3dEnabled) }
+            }
+            if (hub.gfx3dBlocked) Line("O 3D foi desligado automaticamente porque o driver gráfico deste aparelho derrubou o app. Toque em \"Ligar 3D\" para tentar de novo.", Oled.Danger)
+            if (hub.gfx3dEnabled) {
+                World3DViewport(Modifier.fillMaxWidth().height(300.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(16.dp)))
+                when {
+                    hub.graphics3dError != null -> Line(hub.graphics3dError, Oled.Danger)
+                    !hub.graphics3dReady -> Line("Inicializando o terreno 3D…", Oled.Muted)
+                    else -> Line("Arraste para orbitar · pinça para aproximar ou afastar", Oled.Muted)
+                }
+            } else if (!hub.gfx3dBlocked) Line("Desligado por padrão para poupar bateria e garantir estabilidade; o mapa 2D acima mostra o mesmo mundo.", Oled.Muted)
         }
     }
     observerSection(w, hub, vm)
@@ -238,6 +289,7 @@ private fun LazyListScope.worldTab(
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Chip(if (hub.running) "Pausar" else "Continuar", !hub.running) { vm.togglePause() }
                 Chip(if (voiceOn) "Voz ligada" else "Voz desligada", voiceOn) { vm.toggleVoice() }
+                Chip(if (ambientOn) "Som ambiente ligado" else "Som ambiente", ambientOn) { vm.toggleAmbient() }
             }
             // escala logarítmica 1..3600 s simulados por s real
             val pos = (ln(hub.timeScale) / ln(3600.0)).toFloat()
@@ -278,7 +330,7 @@ private val TERRAIN_COLORS = arrayOf(
 )
 
 @Composable
-private fun WorldMap(w: WorldState, l: MapLayers, obs: ObservadorState?, onTap: (Double, Double) -> Unit) {
+internal fun WorldMap(w: WorldState, l: MapLayers, obs: ObservadorState?, onTap: (Double, Double) -> Unit) {
     val n0 = l.side.coerceAtLeast(1)
     val tap by rememberUpdatedState(onTap)
     Canvas(Modifier.fillMaxWidth().aspectRatio(1f).pointerInput(n0) {
@@ -442,6 +494,7 @@ private fun LazyListScope.dialogsTab(w: WorldState) {
         Section("Vínculos") { w.relacoes.entries.sortedByDescending { it.value }.forEach { (k, v) -> Line("$k: $v") } }
     }
     item { Text("Conversas", style = MaterialTheme.typography.titleMedium, color = Oled.Sun) }
+    if (w.conversas.isEmpty()) item { Line("Ninguém conversou ainda. As falas aparecem aqui (com voz PT-BR ou em LIBRAS) quando houver cidadãos próximos.", Oled.Muted) }
     items(w.conversas.reversed()) { l ->
         val speaker = w.cidadaoPorId[l.falante]
         val listener = w.cidadaoPorId[l.ouvinte]

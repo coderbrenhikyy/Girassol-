@@ -61,6 +61,6 @@ fun GirassolTheme(preset: TypePreset, content: @Composable () -> Unit) {
             surfaceVariant = Oled.Ink, onSurfaceVariant = Oled.Muted, error = Oled.Danger, outline = Color(0x33FFFFFF),
         ),
         typography = typographyFor(preset),
-        content = content,
+        content = { androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides Oled.Text, content = content) },
     )
 }

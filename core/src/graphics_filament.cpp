@@ -7,6 +7,7 @@
 //    beginFrame/render/endFrame sem GPU.
 // Materiais: app/src/main/materials/*.mat → `matc` (CI) → assets/materials/*.filamat → setMaterialDir().
 #if defined(GIRASSOL_WITH_FILAMENT)
+#include <cstdlib>
 #include "girassol/detmath.hpp"
 #include "girassol/graphics.hpp"
 
@@ -71,8 +72,14 @@ public:
         if (headless_) {
             engine_ = Engine::create(Engine::Backend::NOOP);
         } else {
-            engine_ = Engine::create(Engine::Backend::VULKAN);
+            // Compatibilidade de drivers (Mali/Adreno/PowerVR/Xclipse): OpenGL ES 3 é o padrão porque é o caminho mais
+            // testado em SoCs ARM; o Vulkan só é tentado quando o app o autoriza (GIRASSOL_GFX_BACKEND=vulkan), pois um
+            // driver Vulkan defeituoso derruba o processo com SIGSEGV, o que nenhum try/catch captura.
+            const char* pref = std::getenv("GIRASSOL_GFX_BACKEND");
+            const bool vulkanFirst = pref != nullptr && std::string(pref) == "vulkan";
+            if (vulkanFirst) engine_ = Engine::create(Engine::Backend::VULKAN);
             if (!engine_) engine_ = Engine::create(Engine::Backend::OPENGL);
+            if (!engine_ && !vulkanFirst) engine_ = Engine::create(Engine::Backend::VULKAN);
         }
         if (!engine_) return false;
         swap_ = headless_ ? engine_->createSwapChain(static_cast<uint32_t>(width), static_cast<uint32_t>(height), 0)

@@ -74,6 +74,13 @@ if(GIRASSOL_WITH_LLAMA)
   if(NOT ANDROID)
     set(GGML_NATIVE OFF CACHE BOOL "" FORCE)     # binário reprodutível no CI (sem -march=native)
   endif()
+  if(ANDROID)
+    # Compatibilidade ARM: linha de base sem -march=native (nada de instruções que um Cortex-A53/A55 não tenha).
+    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+    if(ANDROID_ABI STREQUAL "armeabi-v7a")
+      set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)   # sgemm.cpp usa NEON FP16 (vld1q_f16), ausente no ARMv7 do NDK
+    endif()
+  endif()
   add_subdirectory(${LLAMA_CPP_DIR} ${CMAKE_BINARY_DIR}/llama.cpp EXCLUDE_FROM_ALL)
   # cabeçalhos de terceiros como SYSTEM: -Werror do núcleo não se aplica a llama.h/ggml.h
   target_include_directories(girassol_core SYSTEM PRIVATE ${LLAMA_CPP_DIR}/include ${LLAMA_CPP_DIR}/ggml/include)

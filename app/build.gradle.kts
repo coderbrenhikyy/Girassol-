@@ -20,17 +20,18 @@ android {
         applicationId = "com.girassol"
         minSdk = 26
         targetSdk = 36
-        versionCode = 310
-        versionName = "3.1.0"
+        versionCode = 320
+        versionName = "3.2.0"
         externalNativeBuild {
             cmake {
                 cppFlags += listOf("-std=c++20", "-fexceptions", "-frtti")
-                arguments += listOf("-DANDROID_STL=c++_shared")
+                arguments += listOf("-DANDROID_STL=c++_shared", "-DCMAKE_BUILD_TYPE=Release", "-DANDROID_ARM_NEON=ON")
                 llamaDir?.let { arguments += listOf("-DGIRASSOL_WITH_LLAMA=ON", "-DLLAMA_CPP_DIR=$it") }
                 filamentDir?.let { arguments += listOf("-DGIRASSOL_WITH_FILAMENT=ON", "-DFILAMENT_DIR=$it") }
             }
         }
-        ndk { abiFilters += listOf("arm64-v8a") }
+        // arm64-v8a: SoCs ARM modernos; armeabi-v7a: ARM de 32 bits (Android Go, userspace 32 bits em CPUs ARM64); x86_64: emuladores/Chromebooks.
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
 
     externalNativeBuild {
@@ -58,7 +59,14 @@ android {
     buildFeatures { compose = true }
     sourceSets["main"].java.srcDirs("src/main/kotlin")
     sourceSets["test"].java.srcDirs("src/test/kotlin")
-    testOptions { unitTests.isReturnDefaultValues = true }
+    testOptions {
+        unitTests {
+            isReturnDefaultValues = true
+            isIncludeAndroidResources = true
+            // -Probolectric.dir=<pasta com o android-all-instrumented-*.jar> usa o Robolectric sem baixar nada (CI/offline).
+            all { t -> providers.gradleProperty("robolectric.dir").orNull?.let { t.systemProperty("robolectric.offline", "true"); t.systemProperty("robolectric.dependency.dir", it) } }
+        }
+    }
 }
 
 kotlin {
@@ -80,5 +88,9 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.16")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("androidx.test:core-ktx:1.7.0")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     testImplementation("org.json:json:20250517")   // org.json real na JVM (o android.jar só tem stubs)
 }

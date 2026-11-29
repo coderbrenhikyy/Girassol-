@@ -22,7 +22,7 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 7)
         }
-        runCatching { SimulationService.start(this) }
+        runCatching { SimulationService.start(this) }.onFailure { com.girassol.core.CrashGuard.report("Início do serviço", it) }
         setContent { GirassolApp(vm) }
     }
 
