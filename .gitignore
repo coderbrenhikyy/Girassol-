@@ -18,3 +18,7 @@ third_party/sqlite/sqlite3ext.h
 __pycache__/
 third_party/native/
 app/src/main/assets/materials/
+
+# Melodrama (ITF Free Font License): pode ser embutida no APK, mas NÃO pode ser redistribuída via repositório.
+# Coloque os .ttf em app/fontshare/font/ (melodrama_regular.ttf etc.) para incluí-la no build local.
+app/fontshare/

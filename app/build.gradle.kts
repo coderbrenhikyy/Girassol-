@@ -58,6 +58,8 @@ android {
     }
     buildFeatures { compose = true }
     sourceSets["main"].java.srcDirs("src/main/kotlin")
+    // Fontes Fontshare (licença proíbe redistribuir em repositório): só entram se existirem localmente (ver .gitignore)
+    sourceSets["main"].res.srcDirs("src/main/res", "fontshare")
     sourceSets["test"].java.srcDirs("src/test/kotlin")
     testOptions {
         unitTests {
