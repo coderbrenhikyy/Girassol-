@@ -1,0 +1,94 @@
+diff -u a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -36,6 +36,10 @@
+   target_compile_options(girassol_tests PRIVATE ${GIRASSOL_WARN})
+   add_test(NAME girassol_tests COMMAND girassol_tests)
+   set_tests_properties(girassol_tests PROPERTIES TIMEOUT 1800)
++  add_executable(fenomenos_tests tests/test_fenomenos_e_inferencia.cpp)
++  target_include_directories(fenomenos_tests PRIVATE core/include)
++  target_compile_options(fenomenos_tests PRIVATE ${GIRASSOL_WARN})
++  add_test(NAME fenomenos_tests COMMAND fenomenos_tests)
+ endif()
+ 
+ if(GIRASSOL_BUILD_JNI)
+diff -u a/core/src/cognition.cpp b/core/src/cognition.cpp
+--- a/core/src/cognition.cpp
++++ b/core/src/cognition.cpp
+@@ -624,7 +624,7 @@
+     grammar_ = Gbnf::parse(utteranceGrammar(), &err);
+ }
+ 
+-void CognitionSystem::setMemoryCapacity(std::size_t c) { memCap_ = std::max<std::size_t>(8, c); for (auto& [id, m] : mem_) m.setCapacity(memCap_); }
++void CognitionSystem::setMemoryCapacity(std::size_t c) { memCap_ = std::max<std::size_t>(8, c); for (auto& [id, m] : mem_) m.setCapacity(memCap_); }  // det-ok: operação por elemento, independente da ordem
+ 
+ int CognitionSystem::groupOf(const World& w, const Citizen& z) const {
+     int x = z.x, y = z.y;
+@@ -693,7 +693,11 @@
+     // Alertas de perigo da hora → episódios + crença compartilhada entre co-observadores.
+     std::unordered_map<std::int64_t, std::vector<std::uint32_t>> byEvent;
+     for (const auto& z : w.citizens) if (z.alive && z.alertEventId >= 0) byEvent[z.alertEventId].push_back(z.id);
+-    for (auto& [eid, ids] : byEvent) {
++    std::vector<std::int64_t> evKeys;
++    for (const auto& kv : byEvent) evKeys.push_back(kv.first);  // det-ok: ordenado logo abaixo
++    std::sort(evKeys.begin(), evKeys.end());
++    for (const auto eid : evKeys) {
++        auto& ids = byEvent[eid];
+         const std::string fact = "evento:" + std::to_string(eid);
+         const WeatherEvent* ev = nullptr; for (const auto& e : w.events) if (static_cast<std::int64_t>(e.id) == eid) { ev = &e; break; }
+         std::vector<std::uint32_t> fresh;
+@@ -822,7 +826,8 @@
+     }
+     // Remove memórias de cidadãos mortos (o histórico já está no SQLite).
+     std::vector<std::uint32_t> dead;
+-    for (const auto& [id, m] : mem_) { const Citizen* z = findCit(w, id); if (!z || !z->alive) dead.push_back(id); }
++    for (const auto& [id, m] : mem_) { const Citizen* z = findCit(w, id); if (!z || !z->alive) dead.push_back(id); }  // det-ok: a remoção abaixo é por id; dead é ordenado
++    std::sort(dead.begin(), dead.end());
+     for (auto id : dead) { mem_.erase(id); tom_.forgetAgent(id); }
+     if (dreamsToday.size() > 512) dreamsToday.erase(dreamsToday.begin(), dreamsToday.end() - 512);
+     if (factsToday.size() > 512) factsToday.erase(factsToday.begin(), factsToday.end() - 512);
+diff -u a/core/src/cognition_io.cpp b/core/src/cognition_io.cpp
+--- a/core/src/cognition_io.cpp
++++ b/core/src/cognition_io.cpp
+@@ -156,7 +156,7 @@
+     // 0x201 memória episódica
+     template <class Ar> static void episodic(Ar& ar, CognitionSystem& c) {
+         std::vector<std::uint32_t> ids;
+-        if constexpr (!Ar::reading) { for (const auto& [id, m] : c.mem_) ids.push_back(id); std::sort(ids.begin(), ids.end()); }
++        if constexpr (!Ar::reading) { for (const auto& [id, m] : c.mem_) ids.push_back(id); std::sort(ids.begin(), ids.end()); }  // det-ok: ordenado em seguida
+         std::size_t n = ids.size();
+         ar.size(n, 12);
+         if (!ar.good()) return;
+diff -u a/core/src/omega_engine.cpp b/core/src/omega_engine.cpp
+--- a/core/src/omega_engine.cpp
++++ b/core/src/omega_engine.cpp
+@@ -252,7 +252,7 @@
+     rec(1, [&](tlv::Writer& o) { strata_.write(o); });
+     rec(2, [&](tlv::Writer& o) {
+         o.f64(gm_.lambda); o.f64(gm_.alpha); o.f64(gm_.beta);
+-        std::vector<std::pair<std::uint32_t, std::size_t>> pairs(lifeIndex_.begin(), lifeIndex_.end());
++        std::vector<std::pair<std::uint32_t, std::size_t>> pairs(lifeIndex_.begin(), lifeIndex_.end());  // det-ok: std::sort logo abaixo
+         std::sort(pairs.begin(), pairs.end());
+         o.u32(static_cast<std::uint32_t>(lifeObs_.size()));
+         for (const auto& ob : lifeObs_) { o.f64(ob.entry); o.f64(ob.exit); o.u8(ob.died ? 1 : 0); }
+@@ -276,7 +276,7 @@
+             o.u32(c.id); o.u32(c.offender); o.u32(c.victim); o.i64(c.opened); o.i64(c.closed);
+             o.f64(c.harm); o.f64(c.reparationKcal); o.u8(static_cast<std::uint8_t>(c.stage)); o.u8(c.recidivism ? 1 : 0);
+         }
+-        std::vector<std::pair<std::uint64_t, std::int64_t>> lc(lastClosedPair_.begin(), lastClosedPair_.end());
++        std::vector<std::pair<std::uint64_t, std::int64_t>> lc(lastClosedPair_.begin(), lastClosedPair_.end());  // det-ok: std::sort logo abaixo
+         std::sort(lc.begin(), lc.end());
+         o.u32(static_cast<std::uint32_t>(lc.size()));
+         for (const auto& [k, t] : lc) { o.u64(k); o.i64(t); }
+diff -u a/core/src/omega_science.cpp b/core/src/omega_science.cpp
+--- a/core/src/omega_science.cpp
++++ b/core/src/omega_science.cpp
+@@ -259,7 +259,7 @@
+         std::vector<demo_math::Obs> keep; keep.reserve(lifeObs_.size());
+         std::unordered_map<std::uint32_t, std::size_t> idx;
+         std::size_t dropped = 0;
+-        std::vector<std::pair<std::uint32_t, std::size_t>> pairs(lifeIndex_.begin(), lifeIndex_.end());
++        std::vector<std::pair<std::uint32_t, std::size_t>> pairs(lifeIndex_.begin(), lifeIndex_.end());  // det-ok: std::sort logo abaixo
+         std::sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
+         for (const auto& [id, k] : pairs) {
+             if (lifeObs_[k].died && dropped < 1024) { ++dropped; continue; }

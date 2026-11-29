@@ -1,0 +1,19 @@
+name: Aether-World C++20 & LoRA/DoRA CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CMake
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build C++20 Targets
+        run: cmake --build build -j
+      - name: Run CTest Suite
+        run: ctest --test-dir build --output-on-failure
+      - name: Run LoRA & DoRA Unit Tests
+        run: python3 -m unittest aether_ai/test_lora_dora.py

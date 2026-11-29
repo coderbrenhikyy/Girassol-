@@ -1,0 +1,443 @@
+// Projeto Girassol v3.1.0 — engine.cpp
+#include "girassol/detmath.hpp"
+#include "girassol/engine.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <filesystem>
+#include <tuple>
+#include <sstream>
+
+namespace girassol {
+
+Engine::Engine(std::uint64_t seed, const DeviceProfile& device) : device_(device), plan_(MemoryTierManager::plan(device)) {
+    WorldConfig cfg;
+    cfg.seed = seed;
+    cfg.gridSide = plan_.gridSide;
+    cfg.maxCitizens = plan_.maxCitizens;
+    cfg.foundingCitizens = 0;   // Biosfera abre sem população ou estruturas; a fundação deve ser explícita.
+    cfg.historyCapacity = std::max<std::uint64_t>(256, plan_.historyCapacity);
+    world_ = std::make_unique<World>(cfg);
+    omega_ = std::make_unique<omega::GiraV10OmegaEngine>(*world_);
+    gfxPlan_ = gfx::planGraphics(device.totalRamBytes, gfx::SocInfo{}, 0, false, 60);
+    installDayHook();
+}
+
+void Engine::installDayHook() {
+    // Um único gancho de fim de dia: primeiro o Omega (que lê os buffers diários), depois o SQLite.
+    world_->onDayEnd = [this](World& w, const DailySummary& d) {
+        omega_->onDayEnd(w, d);
+        auto out = omega_->takeDayOut();
+        if (!db_) return;
+        try {
+            db_->saveDay(w, d);
+            OmegaDayRecord r;
+            r.day = d.day;
+            for (const auto& [id, mem] : omega_->cognition().memories())
+                for (const auto& e : mem.episodes())
+                    if (e.tick > w.tick() - 24 && e.kind != cog::EpisodeKind::Sonho)
+                        r.episodes.push_back({id, e.tick, cog::episodeKindName(e.kind), e.valence, e.importance, e.text});
+            std::sort(r.episodes.begin(), r.episodes.end(), [](const auto& a, const auto& b) { return std::tie(a.citizen, a.tick) < std::tie(b.citizen, b.tick); });
+            for (auto& [c, t] : out.facts) r.facts.push_back({c, std::move(t)});
+            for (auto& [c, t] : out.dreams) r.dreams.push_back({c, std::move(t)});
+            static const char* stg[] = {"Escuta", "Reconhecimento", "Reparacao", "Reintegracao", "Encerrado"};
+            for (const auto& j : out.justiceChanged)
+                r.justice.push_back({j.id, j.offender, j.victim, stg[static_cast<int>(j.stage)], j.opened, j.closed, j.reparationKcal, j.recidivism});
+            for (const auto& m : out.milestonesReached) r.milestones.push_back({m.id, m.name, m.tick});
+            r.metricsJson = std::move(out.metricsJson);
+            db_->saveOmegaDay(r);
+        } catch (const std::exception& e) {
+            w.log(LogKind::Rollover, 0, std::string("Falha ao gravar dia (mantido em RAM): ") + e.what());
+        }
+    };
+}
+
+void Engine::stepLocked(int ticks) {
+    for (int i = 0; i < ticks; ++i) {
+        world_->step();
+        omega_->step(*world_);
+        // Gravação incremental a cada 6 h simuladas (o fechamento diário completo continua no onDayEnd).
+        if (db_ && world_->tick() % 6 == 0) {
+            try { lastIncremental_ = db_->saveIncremental(*world_); }
+            catch (const std::exception& e) { world_->log(LogKind::Rollover, 0, std::string("Falha na gravação incremental: ") + e.what()); }
+        }
+    }
+}
+
+int Engine::step(int ticks) {
+    std::lock_guard lk(mu_);
+    stepLocked(std::clamp(ticks, 0, 24 * 365));
+    return world_->population();
+}
+
+int Engine::catchUp(double elapsedRealSec, int maxTicks) {
+    std::lock_guard lk(mu_);
+    if (!std::isfinite(elapsedRealSec) || elapsedRealSec <= 0.0) return 0;
+    maxTicks = std::clamp(maxTicks, 0, 24 * 365);
+    carry_ += std::min(elapsedRealSec, 3.0e7) * timeScale_ / 3600.0;
+    const int n = static_cast<int>(std::min<double>(std::floor(carry_), maxTicks));
+    carry_ -= n;
+    if (carry_ > maxTicks) carry_ = 0.0;   // atraso excessivo: descarta (o mundo não "corre" infinitamente para alcançar)
+    stepLocked(n);
+    return n;
+}
+
+void Engine::setTimeScale(double s) {
+    std::lock_guard lk(mu_);
+    timeScale_ = std::isfinite(s) ? std::clamp(s, 1.0, 3600.0) : 60.0;
+}
+double Engine::timeScale() { std::lock_guard lk(mu_); return timeScale_; }
+int Engine::lastIncrementalRows() { std::lock_guard lk(mu_); return lastIncremental_; }
+
+void Engine::flush() {
+    std::lock_guard lk(mu_);
+    if (!db_) return;
+    try {
+        lastIncremental_ = db_->saveIncremental(*world_);
+        db_->saveSnapshot(*world_);
+        db_->checkpoint();
+        if (!tlvPath_.empty()) {
+            std::vector<tlv::Record> recs = tlv::worldRecords(*world_);
+            for (auto& r : omega_->records()) recs.push_back(std::move(r));
+            std::string err;
+            if (!tlv::writeFileAtomic(tlvPath_, tlv::encodeFile(recs), &err)) world_->log(LogKind::Rollover, 0, "Falha no checkpoint TLV: " + err);
+        }
+    } catch (const std::exception& e) {
+        world_->log(LogKind::Rollover, 0, std::string("Falha no flush: ") + e.what());
+    }
+}
+
+std::string Engine::citizenDetailJson(std::uint32_t id) { std::lock_guard lk(mu_); return world_->citizenDetailJson(id); }
+
+std::string Engine::snapshotJson(int maxCitizens, int maxLines) {
+    std::lock_guard lk(mu_);
+    return world_->snapshotJson(std::clamp(maxCitizens, 0, 4096), std::clamp(maxLines, 0, 512));
+}
+
+std::vector<float> Engine::mapLayers() { std::lock_guard lk(mu_); return world_->mapLayers(); }
+int Engine::side() { std::lock_guard lk(mu_); return world_->side(); }
+std::uint64_t Engine::stateHash() { std::lock_guard lk(mu_); return world_->stateHash(); }
+
+void Engine::openDatabase(const std::string& path) {
+    std::lock_guard lk(mu_);
+    db_ = std::make_unique<Database>(path, plan_.sqliteCacheKiB);
+    tlvPath_ = path + ".tlv";
+    installDayHook();
+}
+
+bool Engine::setLlmModel(const std::string& ggufPath, int nCtx, int nThreads, std::string* err) {
+    std::lock_guard lk(mu_);
+    if (!plan_.llmEnabled) { if (err) *err = "tier sem orcamento para LLM; usando fallback deterministico"; world_->setLlm(nullptr); return false; }
+    auto be = createLlamaBackend(ggufPath, nCtx > 0 ? std::min(nCtx, plan_.llmContext) : plan_.llmContext, std::clamp(nThreads, 1, 8), err);
+    world_->setLlm(be);
+    return be != nullptr;
+}
+
+std::string Engine::autoloadModel(const std::string& modelsDir, int nThreads) {
+    std::lock_guard lk(mu_);
+    namespace fs = std::filesystem;
+    std::vector<MemoryTierManager::LocalModel> models;
+    std::error_code ec;
+    if (!modelsDir.empty() && fs::is_directory(modelsDir, ec)) {
+        for (fs::directory_iterator it(modelsDir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+            if (!it->is_regular_file(ec)) continue;
+            std::string ext = it->path().extension().string();
+            for (auto& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (ext != ".gguf") continue;
+            MemoryTierManager::LocalModel m;
+            m.path = it->path().string(); m.name = it->path().filename().string();
+            const auto info = probeGguf(m.path);
+            m.valid = info.ok; m.bytes = info.fileBytes;
+            models.push_back(std::move(m));
+            if (models.size() >= 64) break;
+        }
+    }
+    std::sort(models.begin(), models.end(), [](const auto& a, const auto& b) { return a.name < b.name; });
+    const int sel = MemoryTierManager::selectLocalModel(plan_, models);
+    bool loaded = false; std::string err;
+    if (sel >= 0) {
+        const auto& m = models[static_cast<std::size_t>(sel)];
+        auto be = createLlamaBackend(m.path, plan_.llmContext, std::clamp(nThreads, 1, 8), &err);
+        loaded = be != nullptr;
+        world_->setLlm(be);
+    } else {
+        world_->setLlm(nullptr);
+        err = models.empty() ? "nenhum .gguf no armazenamento interno" : "nenhum .gguf valido cabe no orcamento do tier";
+    }
+    auto esc = [](const std::string& x) {
+        std::string o; for (char ch : x) { if (ch == '"' || ch == '\\') o += '\\'; if (static_cast<unsigned char>(ch) >= 0x20) o += ch; } return o;
+    };
+    std::ostringstream j;
+    j << "{\"llamaCompiled\":" << (llamaCompiled() ? "true" : "false") << ",\"tier\":\"" << MemoryTierManager::tierName(plan_.tier)
+      << "\",\"tierIndex\":" << MemoryTierManager::tierIndex(plan_.tier) << ",\"llmBudgetBytes\":" << plan_.llmBudgetBytes
+      << ",\"kvBytes\":" << plan_.llmKvBytes << ",\"context\":" << plan_.llmContext << ",\"candidates\":[";
+    for (std::size_t i = 0; i < models.size(); ++i)
+        j << (i ? "," : "") << "{\"name\":\"" << esc(models[i].name) << "\",\"bytes\":" << models[i].bytes << ",\"valid\":" << (models[i].valid ? "true" : "false") << "}";
+    j << "],\"selected\":\"" << (sel >= 0 ? esc(models[static_cast<std::size_t>(sel)].name) : std::string()) << "\",\"loaded\":" << (loaded ? "true" : "false")
+      << ",\"mode\":\"" << (loaded ? "llm" : "simbolico") << "\",\"error\":\"" << esc(err) << "\"}";
+    return j.str();
+}
+
+std::vector<std::int16_t> Engine::synthesize(std::uint32_t citizenId, const std::string& text, int sampleRate) {
+    std::lock_guard lk(mu_);
+    for (const auto& z : world_->citizens)
+        if (z.id == citizenId) {
+            if (z.mute || !z.alive) return {};
+            // Lote 2: prosódia expressiva (humor, urgência de alerta, doença) sobre o timbre fixo do cidadão.
+            const double urgency = z.alertEventId >= 0 ? 1.0 : (z.helpTarget >= 0 ? 0.6 : 0.0);
+            const VoiceProfile vp = voice::expressive(z.voice, z.mood, urgency, z.sickness);
+            return voice::synthesize(text, vp, std::clamp(sampleRate, 8000, 48000));
+        }
+    return {};
+}
+
+bool Engine::forceEvent(int type, double x, double y, double intensity) {
+    std::lock_guard lk(mu_);
+    if (type < 0 || type >= kWeatherEventTypes) return false;
+    if (omega_->silentVigil()) return false;   // Vigília Silenciosa: observação pura, sem manipulação
+    const double n = world_->side();
+    world_->forceEvent(static_cast<WeatherEventType>(type), std::clamp(x, 0.0, n - 1), std::clamp(y, 0.0, n - 1), std::max(0.0, intensity));
+    return true;
+}
+
+void Engine::trim(TrimLevel level) {
+    std::lock_guard lk(mu_);
+    plan_ = MemoryTierManager::applyTrim(plan_, level);
+    world_->cfg.historyCapacity = std::max<std::uint64_t>(256, plan_.historyCapacity);
+    while (world_->history.size() > world_->cfg.historyCapacity) world_->history.pop_front();
+    if (!plan_.llmEnabled) world_->setLlm(nullptr);
+    if (db_) db_->checkpoint();
+}
+
+std::string Engine::planJson(const TierPlan& p) {
+    std::ostringstream o;
+    o << "{\"tier\":\"" << MemoryTierManager::tierName(p.tier) << "\",\"usableBytes\":" << p.usableBytes << ",\"llmBudgetBytes\":" << p.llmBudgetBytes
+      << ",\"simBudgetBytes\":" << p.simBudgetBytes << ",\"historyBudgetBytes\":" << p.historyBudgetBytes << ",\"llmEnabled\":" << (p.llmEnabled ? "true" : "false")
+      << ",\"llmModel\":\"" << p.llmModel << "\",\"llmContext\":" << p.llmContext << ",\"llmKvBytes\":" << p.llmKvBytes << ",\"gridSide\":" << p.gridSide
+      << ",\"maxCitizens\":" << p.maxCitizens << ",\"historyCapacity\":" << p.historyCapacity << ",\"sqliteCacheKiB\":" << p.sqliteCacheKiB
+      << ",\"voiceSampleRate\":" << p.voiceSampleRate << "}";
+    return o.str();
+}
+
+// ───── Lote 3 ─────
+std::string Engine::omegaJson() { std::lock_guard lk(mu_); return omega_->json(*world_); }
+std::string Engine::cognitionJson(std::uint32_t id) { std::lock_guard lk(mu_); return omega_->cognitionJson(*world_, id); }
+
+std::string Engine::microscope(int type, int x, int y, std::uint32_t citizenId, double mag) {
+    std::lock_guard lk(mu_);
+    const auto t = static_cast<omega::SampleType>(std::clamp(type, 0, 3));
+    const double m = std::isfinite(mag) ? mag : 400.0;
+    return omega_->sample(*world_, t, x, y, citizenId, m, bio_.microscopeMaxOrganisms);
+}
+std::string Engine::microscopeStep(double dtS) {
+    std::lock_guard lk(mu_);
+    return omega_->microscopeStep(std::isfinite(dtS) ? dtS : 0.0);
+}
+void Engine::setSilentVigil(bool on) { std::lock_guard lk(mu_); omega_->setSilentVigil(on); }
+bool Engine::silentVigil() { std::lock_guard lk(mu_); return omega_->silentVigil(); }
+void Engine::setCamera(int mode, double x, double y, std::uint32_t follow) {
+    std::lock_guard lk(mu_);
+    omega_->setCamera(std::clamp(mode, 0, 2), std::isfinite(x) ? x : 0.0, std::isfinite(y) ? y : 0.0, follow);
+}
+std::string Engine::observerJson(double dtS) {
+    std::lock_guard lk(mu_);
+    return omega_->observerJson(*world_, std::isfinite(dtS) ? dtS : 0.0, gfxPlan_.viewDistanceCells);
+}
+std::vector<std::int16_t> Engine::renderAudio(int frames, int sr) {
+    std::lock_guard lk(mu_);
+    return omega_->renderAudio(*world_, std::clamp(frames, 0, 48000 * 4), std::clamp(sr > 0 ? sr : bio_.audioSampleRate, 8000, 48000));
+}
+std::string Engine::poseJson(std::uint32_t id) { std::lock_guard lk(mu_); return omega_->poseJson(*world_, id); }
+
+std::vector<std::uint8_t> Engine::tlvBytes() {
+    std::lock_guard lk(mu_);
+    std::vector<tlv::Record> recs = tlv::worldRecords(*world_);
+    for (auto& r : omega_->records()) recs.push_back(std::move(r));
+    return tlv::encodeFile(recs);
+}
+bool Engine::saveTlv(const std::string& path, std::string* err) {
+    const auto bytes = tlvBytes();
+    std::lock_guard lk(mu_);
+    return tlv::writeFileAtomic(path, bytes, err);
+}
+bool Engine::loadTlv(const std::string& path, std::string* err) {
+    std::lock_guard lk(mu_);
+    const auto bytes = tlv::readFile(path, err);
+    if (!bytes) return false;
+    const auto recs = tlv::decodeFile(*bytes, err);
+    if (!recs) return false;
+    if (!tlv::applyWorldRecords(*world_, *recs, err)) return false;
+    if (!omega_->applyRecords(*recs)) {
+        // Mundo restaurado; camadas Omega ausentes/incompatíveis são reinicializadas a partir dele.
+        omega_ = std::make_unique<omega::GiraV10OmegaEngine>(*world_);
+        if (err) *err = "mundo restaurado; camadas Omega reinicializadas";
+    }
+    omega_->rebaseAfterRestore(*world_);
+    omega_->strata().recomputeDrainage(*world_);
+    gfxFrameCacheTick_ = -1;   // checkpoint pode restaurar outro estado com o mesmo tick simulado.
+    ++gfxFrameRevision_;
+    installDayHook();
+    return true;
+}
+std::string Engine::tlvPath() { std::lock_guard lk(mu_); return tlvPath_; }
+
+bool Engine::attachGraphicsSurface(void* nativeWindow, int width, int height, const std::string& materialDir) {
+    std::lock_guard lk(mu_);
+    if (!gfx::filamentAvailable() || !nativeWindow || width <= 0 || height <= 0) return false;
+    if (!renderBackend_) renderBackend_ = gfx::createRenderBackend();
+    if (!renderBackend_) return false;
+    renderBackend_->setMaterialDir(materialDir);
+    if (!renderBackend_->attach(nativeWindow, width, height)) {
+        renderBackend_->detach();
+        renderBackend_.reset();
+        return false;
+    }
+    gfxDistance_ = std::clamp(gfxDistance_, static_cast<float>(world_->side()) * 0.75f,
+                              static_cast<float>(world_->side()) * 4.0f);
+    renderBackend_->applyPlan(gfxPlan_);
+    return true;
+}
+
+void Engine::resizeGraphicsSurface(int width, int height) {
+    std::lock_guard lk(mu_);
+    if (renderBackend_) renderBackend_->resize(width, height);
+}
+
+void Engine::detachGraphicsSurface() {
+    std::lock_guard lk(mu_);
+    if (!renderBackend_) return;
+    renderBackend_->detach();
+    renderBackend_.reset();
+}
+
+void Engine::orbitGraphicsCamera(float yawDelta, float pitchDelta, float zoomDelta) {
+    std::lock_guard lk(mu_);
+    if (std::isfinite(yawDelta)) gfxYaw_ += std::clamp(yawDelta, -1.0f, 1.0f);
+    if (std::isfinite(pitchDelta)) gfxPitch_ = std::clamp(gfxPitch_ + pitchDelta, 0.18f, 1.38f);
+    if (std::isfinite(zoomDelta)) gfxDistance_ *= girassol::dm::exp(-std::clamp(zoomDelta, -1.0f, 1.0f));
+    const float side = static_cast<float>(world_->side());
+    gfxDistance_ = std::clamp(gfxDistance_, side * 0.75f, side * 4.0f);
+}
+
+bool Engine::renderGraphicsFrame() {
+    std::lock_guard lk(mu_);
+    if (!renderBackend_) return false;
+
+    const std::int64_t tick = world_->tick();
+    gfx::FrameData& frame = gfxFrameCache_;
+    if (gfxFrameCacheTick_ != tick || frame.side != world_->side()) {
+        frame.side = world_->side();
+        frame.tick = tick;
+        frame.stateRevision = gfxFrameRevision_;
+        const std::size_t cells = world_->cells_.size();
+        frame.heights.resize(cells);
+        frame.biomass.resize(cells);
+        frame.water.resize(cells);
+        frame.fire.resize(cells);
+        frame.faunaDensity.resize(cells);
+        frame.structureKind.assign(cells, 0U);
+        frame.faunaKind.resize(cells);
+        for (std::size_t i = 0; i < cells; ++i) {
+            const auto& cell = world_->cells_[i];
+            frame.heights[i] = cell.elevation;
+            frame.biomass[i] = static_cast<float>(cell.biomass);
+            frame.water[i] = cell.terrain == Terrain::Ocean ? 10000.0f :
+                (isWater(cell.terrain) ? static_cast<float>(std::max(1.0, cell.surfaceWaterMm)) : 0.0f);
+            frame.fire[i] = static_cast<float>(cell.fire);
+
+            double dominant = 0.0;
+            int dominantTaxon = 0;
+            const bool aquatic = isWater(cell.terrain);
+            for (int taxon = 0; taxon < kTaxa; ++taxon) {
+                const bool waterTaxon = taxon == static_cast<int>(Taxon::Peixe) ||
+                    taxon == static_cast<int>(Taxon::Crustaceo) ||
+                    taxon == static_cast<int>(Taxon::Molusco) ||
+                    taxon == static_cast<int>(Taxon::Odonato) ||
+                    taxon == static_cast<int>(Taxon::Diptero) ||
+                    taxon == static_cast<int>(Taxon::Efemeroptero);
+                const bool waterBird = taxon == static_cast<int>(Taxon::AveAquatica);
+                if (aquatic ? !(waterTaxon || waterBird) : (waterTaxon || waterBird)) continue;
+                const double abundance = cell.fauna[static_cast<std::size_t>(taxon)];
+                if (abundance > dominant) { dominant = abundance; dominantTaxon = taxon; }
+            }
+            frame.faunaDensity[i] = static_cast<float>(dominant);
+            std::uint8_t kind = 0U;
+            if (dominantTaxon == static_cast<int>(Taxon::AveFrugivora) ||
+                dominantTaxon == static_cast<int>(Taxon::AveRapina) ||
+                dominantTaxon == static_cast<int>(Taxon::AveAquatica)) kind = 1U;
+            else if (dominantTaxon == static_cast<int>(Taxon::Reptil) ||
+                     dominantTaxon == static_cast<int>(Taxon::Anfibio)) kind = 2U;
+            else if (dominantTaxon == static_cast<int>(Taxon::Peixe) ||
+                     dominantTaxon == static_cast<int>(Taxon::Crustaceo) ||
+                     dominantTaxon == static_cast<int>(Taxon::Molusco)) kind = 3U;
+            else if ((dominantTaxon >= static_cast<int>(Taxon::Coleoptero) &&
+                      dominantTaxon <= static_cast<int>(Taxon::Anelideo)) ||
+                     dominantTaxon == static_cast<int>(Taxon::Odonato) ||
+                     dominantTaxon == static_cast<int>(Taxon::Diptero) ||
+                     dominantTaxon == static_cast<int>(Taxon::Efemeroptero)) kind = 4U;
+            frame.faunaKind[i] = kind;
+        }
+        for (const auto& structure : world_->structures) {
+            if (structure.destroyed || !world_->inBounds(structure.x, structure.y)) continue;
+            const std::size_t k = static_cast<std::size_t>(structure.y) * static_cast<std::size_t>(frame.side) +
+                                  static_cast<std::size_t>(structure.x);
+            frame.structureKind[k] = structure.type == StructureType::Oca ? 1U : 2U;
+        }
+        gfxFrameCacheTick_ = tick;
+    }
+
+    const float center = (static_cast<float>(frame.side) - 1.0f) * 0.5f;
+    const int cx = std::clamp(frame.side / 2, 0, frame.side - 1);
+    const int cy = std::clamp(frame.side / 2, 0, frame.side - 1);
+    const float ground = static_cast<float>(world_->cell(cx, cy).elevation) * 0.004f;
+    const float horizontal = gfxDistance_ * girassol::dm::cos(gfxPitch_);
+    frame.targetX = center; frame.targetY = center; frame.targetZ = ground;
+    frame.cameraX = center + girassol::dm::sin(gfxYaw_) * horizontal;
+    frame.cameraY = center + girassol::dm::cos(gfxYaw_) * horizontal;
+    frame.cameraZ = ground + gfxDistance_ * girassol::dm::sin(gfxPitch_);
+    constexpr double kTau = 6.28318530717958647692;
+    const double phase = kTau * static_cast<double>(tick % 24) / 24.0;
+    frame.sunElevation = static_cast<float>(girassol::dm::sin(phase - 1.57079632679489661923));
+    return renderBackend_->render(frame);
+}
+
+std::string Engine::graphicsPlanJson(int thermalStatus, bool saver, const std::string& hw, const std::string& model, int hz) {
+    std::lock_guard lk(mu_);
+    const auto soc = gfx::detectSoc(hw, model, "");
+    gfxPlan_ = gfx::planGraphics(device_.totalRamBytes, soc, std::clamp(thermalStatus, 0, 6), saver, std::clamp(hz, 30, 240));
+    if (renderBackend_) renderBackend_->applyPlan(gfxPlan_);
+    return gfx::planJson(gfxPlan_, soc);
+}
+
+std::string Engine::thermalSample(const mb::BiosphereInputs& in) {
+    std::lock_guard lk(mu_);
+    bio_ = omega_->biosphere().update(in, plan_);
+    omega_->cognitionEveryTicks = bio_.cognitionEveryTicks;
+    if (!bio_.llmAllowed && world_->llm_) world_->setLlm(nullptr);
+    return bio_.json();
+}
+
+std::string Engine::evaluateLora(const mb::LoraCandidate& c, double headroom) {
+    std::lock_guard lk(mu_);
+    const auto d = omega_->loraGate().evaluate(c, plan_, headroom);
+    const std::string j = d.json();
+    if (db_) {
+        try { db_->saveLoraDecision({c.id, c.parentId, c.generation, d.promoted, d.hoeffding, d.kl, c.sizeBytes, j}, world_->tick()); }
+        catch (const std::exception& e) { world_->log(LogKind::Rollover, 0, std::string("Falha ao registrar LoRA: ") + e.what()); }
+    }
+    return j;
+}
+
+std::string Engine::evaluateLoraSequential(const mb::LoraCandidate& c, const std::vector<std::uint8_t>& probes, double headroom) {
+    std::lock_guard lk(mu_);
+    const auto d = omega_->loraGate().evaluateSequential(c, probes, plan_, headroom);
+    const std::string j = d.json();
+    if (db_) {
+        try { db_->saveLoraDecision({c.id, c.parentId, c.generation, d.promoted, d.hoeffding, d.kl, c.sizeBytes, j}, world_->tick()); }
+        catch (const std::exception& e) { world_->log(LogKind::Rollover, 0, std::string("Falha ao registrar LoRA: ") + e.what()); }
+    }
+    return j;
+}
+
+} // namespace girassol

@@ -1,0 +1,401 @@
+// Projeto Girassol v3.1.0 — SimulationHub.kt
+// Dono único (por processo) do mundo nativo. O relógio é contínuo: cada quadro mede o tempo real decorrido
+// (SystemClock.elapsedRealtime) e chama Engine::catchUp, que converte segundos reais em ticks horários pela
+// escala de tempo (padrão 60 s simulados por s real; [1, 3600]). O SimulationService mantém o processo vivo
+// em segundo plano; a UI apenas observa o StateFlow. Persistência incremental SQLite WAL a cada 6 ticks
+// (no núcleo) e flush (incremental + snapshot + checkpoint) ao pausar, ao ir para segundo plano e ao fechar.
+// Lote 3: o laço também alimenta o GiraV10OmegaEngine da aba Mundo — câmera observadora a cada quadro,
+// painel Ômega/Cognição/Laboratório conforme o sub-painel visível, amostra térmica a cada 8 quadros
+// (GirassolBiosphereController: maxTicksPerFrame limita o catchUp quando o aparelho esquenta) e plano gráfico
+// adaptativo (RAM 2/4/8/12+ GB sem teto de 4 GB, SoC Snapdragon/Exynos/MediaTek/Tensor, status térmico).
+// Nada disto é exposto ao GiraOS (Lote 4).
+package com.girassol.core
+
+import android.app.ActivityManager
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.display.DisplayManager
+import android.os.BatteryManager
+import android.os.Build
+import android.os.PowerManager
+import android.os.SystemClock
+import android.view.Surface
+import androidx.annotation.RequiresApi
+import android.view.Display
+import com.girassol.world.CidadaoDetalhe
+import com.girassol.world.CognicaoState
+import com.girassol.world.GraficosState
+import com.girassol.world.MicroscopioState
+import com.girassol.world.ObservadorState
+import com.girassol.world.OmegaState
+import com.girassol.world.PoseState
+import com.girassol.world.TermicoState
+import com.girassol.world.WorldState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.File
+
+data class HubState(
+    val world: WorldState? = null,
+    val running: Boolean = true,
+    val timeScale: Double = 60.0,
+    val plan: String = "",
+    val error: String? = null,
+    val lastTicks: Int = 0,
+    // Lote 3 — aba Mundo
+    val mundoPanel: Int = MundoPanel.VISAO,
+    val vigil: Boolean = false,
+    val omega: OmegaState? = null,
+    val cognition: CognicaoState? = null,
+    val cognitionCitizen: Int = 0,
+    val observer: ObservadorState? = null,
+    val pose: PoseState? = null,
+    val microscope: MicroscopioState? = null,
+    val microscopeRunning: Boolean = true,
+    val graphics: GraficosState? = null,
+    val thermal: TermicoState? = null,
+    val reading: ThermalReading? = null,
+    val tlvBytes: Int = 0,
+    /** Diagnóstico do carregamento do modelo local (JSON do nativo: tier, candidatos, modo llm/simbolico). */
+    val llmStatus: String = "",
+    val graphics3dReady: Boolean = false,
+    val graphics3dError: String? = null,
+)
+
+/** Sub-painéis da aba Mundo (ferramentas de observação/ciência/manipulação; nunca no GiraOS). */
+object MundoPanel {
+    const val VISAO = 0
+    const val LABORATORIO = 1
+    const val CIENCIA = 2
+    const val COGNICAO = 3
+    const val GRAFICOS = 4
+    val nomes = listOf("Visão", "Laboratório", "Ciência", "Cognição", "Gráficos")
+}
+
+object SimulationHub {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val lock = Mutex()
+    private var world: NativeWorld? = null
+    private var loop: Job? = null
+    private var lastMs = 0L
+    private var frameNo = 0L
+    private var appCtx: Context? = null
+    private var graphicsLoop: Job? = null
+    private var renderMaterialDir: String? = null
+    private val _state = MutableStateFlow(HubState())
+    val state: StateFlow<HubState> = _state.asStateFlow()
+
+    /** Callback opcional de fala (VoicePlayer vive na UI/serviço). */
+    @Volatile var onNewLine: ((NativeWorld, WorldState) -> Unit)? = null
+
+    const val FRAME_MS = 250L
+    const val MAX_TICKS_PER_FRAME = 48
+
+    fun ensureStarted(ctx: Context) {
+        if (loop != null) return
+        if (!NativeBridge.loaded) {
+            _state.value = HubState(error = "Biblioteca nativa indisponível: ${NativeBridge.loadError}")
+            return
+        }
+        val app = ctx.applicationContext
+        appCtx = app
+        renderMaterialDir = prepareFilamentMaterials(app)
+        loop = scope.launch {
+            lock.withLock {
+                val profile = deviceProfile(app)
+                val plan = NativeBridge.nativePlanTier(profile.totalRamBytes, profile.availRamBytes, profile.bigCores, profile.perfFactor, profile.lowMemory) ?: ""
+                val w = NativeWorld(System.currentTimeMillis() / 86_400_000L, profile)
+                val dir = app.filesDir
+                runCatching { w.openDb(File(dir, "girassol.db").absolutePath) }
+                // Modelo GGUF estritamente externo ao APK: <filesDir>/models/*.gguf, escolhido no nativo pelo tier
+                // de RAM (2/4/8/12 GB+). Sem nenhum .gguf utilizável, o fallback simbólico determinístico assume.
+                val models = File(dir, "models").apply { mkdirs() }
+                val llm = runCatching { w.autoloadModel(models.absolutePath, profile.bigCores.coerceIn(1, 4)) }.getOrNull()
+                _state.value = _state.value.copy(llmStatus = llm ?: "")
+                w.setTimeScale(_state.value.timeScale)
+                world = w
+                _state.value = _state.value.copy(plan = plan)
+            }
+            lastMs = SystemClock.elapsedRealtime()
+            while (isActive) {
+                frame()
+                delay(FRAME_MS)
+            }
+        }
+    }
+
+    private suspend fun frame() = lock.withLock {
+        val w = world ?: return@withLock
+        val now = SystemClock.elapsedRealtime()
+        val dt = ((now - lastMs).coerceAtLeast(0L)) / 1000.0
+        lastMs = now
+        val n = frameNo++
+        var s = _state.value
+
+        // 1) Térmico/energia a cada 8 quadros (~2 s): o controlador da biosfera decide a fidelidade.
+        if (n % 8L == 0L) {
+            val r = appCtx?.let { runCatching { readThermal(it) }.getOrNull() }
+            if (r != null) {
+                val th = w.thermal(r, (dt * 8.0).coerceIn(0.25, 10.0))?.let { runCatching { TermicoState.parse(it) }.getOrNull() }
+                s = s.copy(reading = r, thermal = th ?: s.thermal)
+            }
+        }
+        // 2) Plano gráfico adaptativo: a cada 32 quadros, ou a cada 8 com o painel Gráficos aberto.
+        if (n % 32L == 0L || (s.mundoPanel == MundoPanel.GRAFICOS && n % 8L == 0L)) {
+            val r = s.reading
+            val g = w.graphicsPlan(r?.thermalStatus ?: 0, r?.batterySaver ?: false, hardwareName(), socModel(), refreshHz())
+                ?.let { runCatching { GraficosState.parse(it) }.getOrNull() }
+            s = s.copy(graphics = g ?: s.graphics, tlvBytes = if (s.mundoPanel == MundoPanel.GRAFICOS) w.tlvSize() else s.tlvBytes)
+        }
+
+        // 3) Tempo contínuo, limitado pela fidelidade térmica (T21: potência permitida ⇒ ticks por quadro).
+        val cap = minOf(MAX_TICKS_PER_FRAME, s.thermal?.maxTicksPerFrame ?: MAX_TICKS_PER_FRAME).coerceAtLeast(1)
+        val ticks = if (s.running) w.catchUp(dt, cap) else 0
+        val js = w.snapshot(60, 30)
+        val parsed = js?.let { runCatching { WorldState.parse(it) }.getOrNull() }
+
+        // 4) Câmera observadora (mola criticamente amortecida, L10) a cada quadro.
+        val obs = w.observer(dt.coerceIn(0.0, 2.0))?.let { runCatching { ObservadorState.parse(it) }.getOrNull() }
+
+        // 5) Painéis sob demanda.
+        val panel = s.mundoPanel
+        val omega = if ((panel == MundoPanel.CIENCIA || panel == MundoPanel.COGNICAO) && n % 4L == 0L || s.omega == null && n % 16L == 0L)
+            w.omega()?.let { runCatching { OmegaState.parse(it) }.getOrNull() } else null
+        var cognition: CognicaoState? = null
+        var pose: PoseState? = null
+        if (panel == MundoPanel.COGNICAO && n % 4L == 0L) {
+            val id = s.cognitionCitizen.takeIf { it > 0 } ?: (parsed?.cidadaos?.firstOrNull()?.id ?: 0)
+            cognition = w.cognition(id)?.let { runCatching { CognicaoState.parse(it) }.getOrNull() }
+            pose = w.pose(id)?.let { runCatching { PoseState.parse(it) }.getOrNull() }
+        }
+        val micro = if (panel == MundoPanel.LABORATORIO && s.microscope != null && s.microscopeRunning)
+            w.microscopeStep(dt.coerceIn(0.0, 1.0))?.let { runCatching { MicroscopioState.parse(it) }.getOrNull() } else null
+
+        val cur = _state.value   // mudanças de UI feitas durante o quadro (painel, vigília) prevalecem
+        _state.value = cur.copy(
+            world = parsed ?: cur.world, lastTicks = ticks,
+            reading = s.reading, thermal = s.thermal, graphics = s.graphics, tlvBytes = s.tlvBytes,
+            observer = obs ?: cur.observer, omega = omega ?: cur.omega, cognition = cognition ?: cur.cognition,
+            pose = pose ?: cur.pose, microscope = micro ?: cur.microscope,
+            vigil = obs?.readOnly ?: cur.vigil,
+        )
+        if (parsed != null && ticks > 0) onNewLine?.invoke(w, parsed)
+    }
+
+    // ------------------------------------------------------------ Lote 4: viewport 3D
+    private fun prepareFilamentMaterials(ctx: Context): String {
+        val output = File(ctx.filesDir, "filament-materials").apply { mkdirs() }
+        runCatching {
+            ctx.assets.list("materials").orEmpty()
+                .filter { it.endsWith(".filamat", ignoreCase = true) }
+                .forEach { name ->
+                    val target = File(output, name)
+                    if (!target.isFile || target.length() == 0L) {
+                        ctx.assets.open("materials/$name").use { input ->
+                            target.outputStream().use { out -> input.copyTo(out) }
+                        }
+                    }
+                }
+        }
+        return output.absolutePath
+    }
+
+    fun attachGraphicsSurface(surface: Surface, width: Int, height: Int) {
+        scope.launch {
+            lock.withLock {
+                val native = world ?: return@withLock
+                val dir = renderMaterialDir ?: appCtx?.let { prepareFilamentMaterials(it) }.orEmpty()
+                val ok = runCatching { native.attachGraphics(surface, width, height, dir) }.getOrDefault(false)
+                _state.value = _state.value.copy(
+                    graphics3dReady = ok,
+                    graphics3dError = if (ok) null else "Filament 3D indisponível neste APK. Recompile com GIRASSOL_WITH_FILAMENT=ON e os materiais .filamat."
+                )
+                if (ok) startGraphicsLoopLocked()
+            }
+        }
+    }
+
+    private fun startGraphicsLoopLocked() {
+        if (graphicsLoop?.isActive == true) return
+        graphicsLoop = scope.launch {
+            while (isActive) {
+                lock.withLock { world?.renderGraphics() }
+                delay(16L)
+            }
+        }
+    }
+
+    fun resizeGraphicsSurface(width: Int, height: Int) {
+        scope.launch { lock.withLock { world?.resizeGraphics(width, height) } }
+    }
+
+    fun detachGraphicsSurface() {
+        // SurfaceHolder.Callback.surfaceDestroyed deve liberar o ANativeWindow antes de a Surface morrer.
+        runBlocking {
+            lock.withLock {
+                graphicsLoop?.cancel()
+                graphicsLoop = null
+                world?.detachGraphics()
+                _state.value = _state.value.copy(graphics3dReady = false)
+            }
+        }
+    }
+
+    fun orbitGraphicsCamera(yaw: Float, pitch: Float, zoom: Float = 0f) {
+        scope.launch { lock.withLock { world?.orbitGraphics(yaw, pitch, zoom) } }
+    }
+
+    // ------------------------------------------------------------ Lote 3: aba Mundo
+    fun setMundoPanel(p: Int) {
+        _state.value = _state.value.copy(mundoPanel = p.coerceIn(0, MundoPanel.nomes.size - 1))
+    }
+
+    fun setSilentVigil(on: Boolean) {
+        _state.value = _state.value.copy(vigil = on)
+        scope.launch { lock.withLock { world?.setSilentVigil(on) } }
+    }
+
+    /** mode: 0 Livre (x,y), 1 Seguir (cidadão), 2 Vigília (autônoma). */
+    fun setCamera(mode: Int, x: Double, y: Double, follow: Int) {
+        scope.launch { lock.withLock { world?.setCamera(mode.coerceIn(0, 2), x, y, follow) } }
+    }
+
+    fun setCognitionCitizen(id: Int) {
+        _state.value = _state.value.copy(cognitionCitizen = id.coerceAtLeast(0))
+    }
+
+    /** Coleta uma lâmina: type 0 Água, 1 Solo, 2 Sangue, 3 Tecido; magnificação 40×–100 000× (MET acima de 2000×). */
+    fun sampleMicroscope(type: Int, magnification: Double) {
+        scope.launch {
+            lock.withLock {
+                val w = world ?: return@withLock
+                val st = _state.value
+                val side = w.side().coerceAtLeast(1)
+                val z = st.world?.cidadaos?.let { list -> list.firstOrNull { it.id == st.cognitionCitizen } ?: list.firstOrNull() }
+                val x = st.observer?.x?.toInt()?.coerceIn(0, side - 1) ?: (side / 2)
+                val y = st.observer?.y?.toInt()?.coerceIn(0, side - 1) ?: (side / 2)
+                val js = runCatching { w.microscope(type, z?.x ?: x, z?.y ?: y, z?.id ?: 0, magnification) }.getOrNull()
+                val m = js?.let { runCatching { MicroscopioState.parse(it) }.getOrNull() }
+                _state.value = _state.value.copy(microscope = m, microscopeRunning = true)
+            }
+        }
+    }
+
+    fun toggleMicroscopeRunning() { _state.value = _state.value.copy(microscopeRunning = !_state.value.microscopeRunning) }
+
+    fun saveTlv() {
+        scope.launch {
+            lock.withLock {
+                val w = world ?: return@withLock
+                val dir = appCtx?.filesDir ?: return@withLock
+                runCatching { w.tlvSave(File(dir, "girassol.tlv").absolutePath) }
+                _state.value = _state.value.copy(tlvBytes = w.tlvSize())
+            }
+        }
+    }
+
+    private fun readThermal(ctx: Context): ThermalReading {
+        val bat: Intent? = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val tempC = (bat?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 300) ?: 300) / 10.0
+        val level = bat?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = bat?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        val pct = if (level >= 0 && scale > 0) 100.0 * level / scale else 50.0
+        val plugged = (bat?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+        val mv = bat?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 3850) ?: 3850
+        val bm = ctx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val ua = bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) ?: Long.MIN_VALUE
+        val powerW = if (ua == Long.MIN_VALUE || ua == 0L) 2.0
+                     else (kotlin.math.abs(ua.toDouble()) * mv / 1e9).let { if (it > 50.0) it / 1000.0 else it }.coerceIn(0.1, 20.0)
+        val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val saver = pm?.isPowerSaveMode ?: false
+        val status = if (Build.VERSION.SDK_INT >= 29) pm?.currentThermalStatus ?: 0 else 0
+        // Thermal HAL (API 30+): headroom previsto em 10 s, normalizado (1.0 = limiar SEVERE). Abaixo da API 30
+        // ou com retorno NaN, o nativo usa o modelo RC alimentado pela temperatura da bateria.
+        val headroom = if (Build.VERSION.SDK_INT >= 30 && pm != null)
+            halSampler.sample(SystemClock.elapsedRealtime()) { halHeadroom(pm) }
+        else Double.NaN
+        // Sem sensor público de SoC: estimativa conservadora a partir da bateria e do status térmico do sistema.
+        val socC = tempC + 4.0 + 6.0 * status
+        return ThermalReading(socC, tempC, 25.0, powerW, pct, plugged, saver, status,
+            thermalHeadroom = headroom, socManufacturer = socManufacturer(), socModel = socModel() + " " + hardwareName())
+    }
+
+    private val halSampler = ThermalHeadroomSampler()
+    @RequiresApi(30)
+    private fun halHeadroom(pm: PowerManager): Float = pm.getThermalHeadroom(ThermalHeadroomSampler.FORECAST_SECONDS)
+    private fun hardwareName(): String = Build.HARDWARE ?: ""
+    private fun socManufacturer(): String = if (Build.VERSION.SDK_INT >= 31) (Build.SOC_MANUFACTURER ?: "") else (Build.MANUFACTURER ?: "")
+    private fun socModel(): String = if (Build.VERSION.SDK_INT >= 31) (Build.SOC_MODEL ?: "") else (Build.BOARD ?: "")
+    private fun refreshHz(): Int {
+        val dm = appCtx?.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val hz = dm?.getDisplay(Display.DEFAULT_DISPLAY)?.refreshRate ?: 60f
+        return hz.toInt().coerceIn(30, 165)
+    }
+
+    fun setRunning(run: Boolean) {
+        _state.value = _state.value.copy(running = run)
+        if (!run) flush()
+    }
+
+    fun setTimeScale(scale: Double) {
+        val v = if (scale.isFinite()) scale.coerceIn(1.0, 3600.0) else 60.0
+        _state.value = _state.value.copy(timeScale = v)
+        scope.launch { lock.withLock { world?.setTimeScale(v) } }
+    }
+
+    fun forceEvent(type: Int, intensity: Double) {
+        scope.launch {
+            lock.withLock {
+                val w = world ?: return@withLock
+                val side = w.side().toDouble()
+                val z = _state.value.world?.cidadaos?.firstOrNull()
+                w.forceEvent(type, z?.x?.toDouble() ?: (side / 2), z?.y?.toDouble() ?: (side / 2), intensity)
+            }
+        }
+    }
+
+    suspend fun detail(id: Int): CidadaoDetalhe? = lock.withLock {
+        world?.citizenDetail(id)?.let { runCatching { CidadaoDetalhe.parse(it) }.getOrNull() }
+    }
+
+    fun flush() { scope.launch { lock.withLock { world?.flush() } } }
+    fun trim(level: Int) { scope.launch { lock.withLock { world?.trim(level) } } }
+
+    /** Encerramento ordenado: para o laço, grava tudo e libera o handle exatamente uma vez. */
+    fun shutdown() {
+        val j = loop
+        loop = null
+        scope.launch {
+            j?.cancel()
+            lock.withLock {
+                graphicsLoop?.cancel()
+                graphicsLoop = null
+                world?.detachGraphics()
+                world?.flush()
+                world?.close()
+                world = null
+            }
+        }
+    }
+
+    fun deviceProfile(ctx: Context): DeviceProfile {
+        val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val mi = ActivityManager.MemoryInfo().also { am.getMemoryInfo(it) }
+        val cores = Runtime.getRuntime().availableProcessors()
+        val big = (cores / 2).coerceAtLeast(1)
+        val perf = if (am.isLowRamDevice) 0.6 else 1.0
+        return DeviceProfile(mi.totalMem, mi.availMem, big, perf, mi.lowMemory || am.isLowRamDevice)
+    }
+}

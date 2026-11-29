@@ -1,0 +1,20 @@
+# Projeto Girassol v3.1.0
+build/
+build-*/
+app/build/
+.gradle/
+.kotlin/
+.cxx/
+.idea/
+local.properties
+dist/
+third_party/sqlite/sqlite3.c
+third_party/sqlite/sqlite3.h
+third_party/sqlite/sqlite3ext.h
+*.gguf
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+third_party/native/
+app/src/main/assets/materials/

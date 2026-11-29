@@ -1,0 +1,72 @@
+name: determinism-matrix
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  audit-unordered:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Auditoria de iteração sobre unordered_*
+        # Ajuste os diretórios para os do repositório. Falha se houver achado sem `// det-ok`.
+        run: python3 tools/audit_unordered.py core app/src/main/cpp tests
+
+  phase-a-matrix:
+    needs: audit-unordered
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]   # x86-64 e ARM64
+        cxx: [g++, clang++]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compilar (ASan + UBSan, sem contração FMA)
+        run: |
+          ${{ matrix.cxx }} -std=c++20 -O2 -Wall -Wextra -Wpedantic \
+            -ffp-contract=off -fno-fast-math \
+            -fsanitize=address,undefined -fno-sanitize-recover=all \
+            tests/test_phase_a_closure.cpp -o test_phase_a_closure
+
+      - name: Executar e guardar o digest da plataforma
+        run: |
+          ./test_phase_a_closure | tee out.txt
+          mkdir -p digest
+          grep -E '^(CANARY_DIGEST|LIBM_EXP_CANARY)' out.txt > "digest/${{ matrix.os }}-${{ matrix.cxx }}.txt"
+          # Quando o adaptador do mundo existir, acrescente aqui a linha WORLD_DIGEST:
+          #   ./build/world_digest --seed 42 --ticks 1000 >> "digest/${{ matrix.os }}-${{ matrix.cxx }}.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.os }}-${{ matrix.cxx }}
+          path: digest/
+
+  compare-digests:
+    needs: phase-a-matrix
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digest
+      - name: ARM64 ≡ x86-64 (e g++ ≡ clang++)
+        run: |
+          set -eu
+          ls digest
+          fail=0
+          for key in CANARY_DIGEST WORLD_DIGEST; do
+            vals=$(grep -h "^$key " digest/*.txt | sort -u || true)
+            [ -z "$vals" ] && continue
+            n=$(echo "$vals" | wc -l)
+            echo "== $key: $n valor(es) distinto(s)"; echo "$vals"
+            [ "$n" -ne 1 ] && fail=1
+          done
+          # LIBM_EXP_CANARY é informativo: diverge se a libm diferir entre plataformas.
+          echo "== LIBM_EXP_CANARY (informativo)"; grep -H "^LIBM_EXP_CANARY" digest/*.txt || true
+          exit $fail

@@ -1,0 +1,147 @@
+name: Import Girassol source package
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "bootstrap/Girassol-main-3.1.0.zip"
+      - "bootstrap/Girassol-main-3.1.0.tar.xz"
+      - "bootstrap/Girassol-main-3.1.0.tar.xz.part-*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: girassol-source-import
+  cancel-in-progress: false
+
+jobs:
+  import-source:
+    if: github.ref == 'refs/heads/main' && github.event.head_commit.message != 'Import complete Girassol 3.1.0 source tree'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Reassemble optional multipart TAR.XZ archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          if compgen -G "bootstrap/Girassol-main-3.1.0.tar.xz.part-*" > /dev/null; then
+            cat bootstrap/Girassol-main-3.1.0.tar.xz.part-* > bootstrap/Girassol-main-3.1.0.tar.xz
+          fi
+      - name: Validate archive paths, sizes and SHA-256 manifest
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import stat
+          import tarfile
+          import tempfile
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          zip_archive = Path("bootstrap/Girassol-main-3.1.0.zip")
+          tar_archive = Path("bootstrap/Girassol-main-3.1.0.tar.xz")
+          present = [p for p in (zip_archive, tar_archive) if p.is_file()]
+          if len(present) != 1 or present[0].stat().st_size == 0:
+              raise SystemExit("Exactly one non-empty source archive is required")
+          archive = present[0]
+          if archive.stat().st_size > 50 * 1024 * 1024:
+              raise SystemExit("Compressed source archive exceeds 50 MiB")
+
+          manifest_name = "manifesto_projeto_sha256.json"
+
+          def validate_and_extract(infos, names, read_file):
+              if len(names) != len(set(names)):
+                  raise SystemExit("Archive contains duplicate paths")
+              if sum(info.file_size if hasattr(info, "file_size") else info.size
+                     for info in infos) > 50 * 1024 * 1024:
+                  raise SystemExit("Archive expands beyond the 50 MiB safety budget")
+              for info in infos:
+                  raw = info.filename if hasattr(info, "filename") else info.name
+                  path = PurePosixPath(raw)
+                  if (path.is_absolute() or ".." in path.parts or chr(92) in raw or
+                      raw != path.as_posix() or (path.parts and path.parts[0].endswith(":"))):
+                      raise SystemExit(f"Unsafe archive path: {raw}")
+                  if hasattr(info, "flag_bits"):
+                      mode = info.external_attr >> 16
+                      if info.is_dir() or info.flag_bits & 1 or stat.S_ISLNK(mode):
+                          raise SystemExit(f"Unsupported ZIP member: {raw}")
+                  elif not info.isfile():
+                      raise SystemExit(f"Unsupported TAR member (links and special files are forbidden): {raw}")
+              if manifest_name not in names:
+                  raise SystemExit("SHA-256 manifest is missing")
+              manifest = json.loads(read_file(manifest_name))
+              records = manifest.get("files")
+              if not isinstance(records, list) or manifest.get("file_count") != len(records):
+                  raise SystemExit("Manifest count is invalid")
+              expected = {record.get("path") for record in records}
+              if None in expected or len(expected) != len(records):
+                  raise SystemExit("Manifest contains duplicate or invalid paths")
+              if set(names) != expected | {manifest_name}:
+                  raise SystemExit("Archive entries do not match the manifest")
+              for record in records:
+                  payload = read_file(record["path"])
+                  if len(payload) != record["bytes"]:
+                      raise SystemExit(f"Size mismatch: {record['path']}")
+                  if hashlib.sha256(payload).hexdigest() != record["sha256"]:
+                      raise SystemExit(f"SHA-256 mismatch: {record['path']}")
+
+              destination = Path(tempfile.mkdtemp(prefix="girassol-import-"))
+              for record in records:
+                  relative = PurePosixPath(record["path"])
+                  target = destination.joinpath(*relative.parts)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(read_file(record["path"]))
+              print(f"Validated and extracted {len(records)} source files")
+              print(destination)
+
+          if archive == zip_archive:
+              with zipfile.ZipFile(archive) as package:
+                  infos = package.infolist()
+                  validate_and_extract(infos, package.namelist(), package.read)
+          else:
+              with tarfile.open(archive, "r:xz") as package:
+                  infos = package.getmembers()
+                  by_name = {info.name: info for info in infos}
+                  def read_tar_file(name):
+                      stream = package.extractfile(by_name[name])
+                      if stream is None:
+                          raise SystemExit(f"Could not read TAR member: {name}")
+                      return stream.read()
+                  validate_and_extract(infos, [info.name for info in infos], read_tar_file)
+          PY
+      - name: Import complete project tree into repository root
+        run: |
+          SOURCE_DIR="$(find /tmp -maxdepth 1 -type d -name 'girassol-import-*' -print -quit)"
+          test -n "$SOURCE_DIR"
+          rsync -a --exclude='.git' "$SOURCE_DIR/" ./
+          rm -f bootstrap/Girassol-main-3.1.0.zip bootstrap/Girassol-main-3.1.0.tar.xz
+          rm -f bootstrap/Girassol-main-3.1.0.tar.xz.part-*
+          rmdir bootstrap 2>/dev/null || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "The repository already matches the source archive."
+          else
+            git commit -m "Import complete Girassol 3.1.0 source tree"
+            git push origin HEAD:main
+          fi
+      - name: Dispatch full CI on imported main tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in $(seq 1 12); do
+            if gh workflow run girassol-ci.yml --ref main; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Could not dispatch Girassol CI after source import" >&2
+          exit 1

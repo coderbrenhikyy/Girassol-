@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AETHER-WORLD v2.0 — Inferência Ativa, Fenômenos Autônomos & LoRA/DoRA</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131a26;
+      --panel-alt: #192233;
+      --border: #263248;
+      --text: #e6edf7;
+      --muted: #8ea0bd;
+      --accent: #38bdf8;
+      --accent-2: #818cf8;
+      --danger: #f43f5e;
+      --warn: #f59e0b;
+      --ok: #10b981;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand h1 { font-size: 16px; font-weight: 700; letter-spacing: 0.4px; }
+    .badge {
+      font-size: 11px; padding: 3px 8px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.14); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .kpis { display: flex; gap: 16px; font-size: 12px; color: var(--muted); }
+    .kpis strong { color: var(--text); font-variant-numeric: tabular-nums; }
+    .controls { display: flex; gap: 8px; flex-wrap: wrap; }
+    button {
+      background: var(--panel-alt);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 6px 12px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    button:hover { border-color: var(--accent); color: var(--accent); }
+    button.primary { background: var(--accent); color: #05101c; border-color: var(--accent); }
+    button.primary:hover { opacity: 0.9; color: #05101c; }
+    button.danger { border-color: rgba(244, 63, 94, 0.45); color: #fda4af; }
+    button.danger:hover { background: rgba(244, 63, 94, 0.18); }
+
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 440px 1fr;
+      overflow: hidden;
+    }
+    .left-col {
+      border-right: 1px solid var(--border);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      overflow-y: auto;
+    }
+    canvas#worldCanvas {
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      background: #070a10;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .legend {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+      font-size: 11px; color: var(--muted);
+      background: var(--panel); padding: 10px; border-radius: 8px; border: 1px solid var(--border);
+    }
+    .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
+
+    .right-col {
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .tabs {
+      display: flex;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 0 14px;
+      gap: 6px;
+    }
+    .tab-btn {
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      border-radius: 0;
+      padding: 12px 16px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .tab-btn.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+    }
+    .tab-pane {
+      display: none;
+      flex: 1;
+      padding: 16px;
+      overflow-y: auto;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .tab-pane.active { display: flex; }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+    }
+    .card h3 { font-size: 13px; margin-bottom: 10px; color: var(--accent); text-transform: uppercase; letter-spacing: 0.5px; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .pill {
+      padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 700;
+      background: rgba(129, 140, 248, 0.16); color: #c7d2fe;
+    }
+    .pill.cascade { background: rgba(244, 63, 94, 0.2); color: #fda4af; }
+
+    .event-list, .chat-feed {
+      display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto;
+    }
+    .event-item, .chat-item {
+      background: var(--panel-alt);
+      border-left: 3px solid var(--accent);
+      padding: 9px 11px;
+      border-radius: 6px;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+    .event-item.danger { border-left-color: var(--danger); }
+    .chat-item.radio { border-left-color: var(--warn); }
+    .chat-item.user { border-left-color: var(--ok); }
+    .meta { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+
+    .chat-input-bar { display: flex; gap: 8px; margin-top: auto; }
+    select, input {
+      background: var(--panel-alt); color: var(--text); border: 1px solid var(--border);
+      padding: 8px 10px; border-radius: 6px; font-size: 12px;
+    }
+    input[type="text"] { flex: 1; }
+
+    .form-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 12px; }
+    .form-group { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+    svg#lossChart { width: 100%; height: 150px; background: #080c14; border-radius: 6px; border: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>AETHER-WORLD</h1>
+      <span class="badge">C++20 FEP + limiar/Poisson + LoRA/DoRA</span>
+    </div>
+    <div class="kpis">
+      <span>Tick: <strong id="kpiTick">0</strong></span>
+      <span>Fluxo Geomagnético: <strong id="kpiFlux">0.00</strong></span>
+      <span>Energia Livre Média $\bar{F}$: <strong id="kpiFE">0.000</strong></span>
+      <span>Eventos: <strong id="kpiEvents">0</strong></span>
+    </div>
+    <div class="controls">
+      <button class="primary" onclick="stepWorld(1)">+1 Passo</button>
+      <button id="btnAuto" onclick="toggleAuto()">▶ Auto</button>
+      <button class="danger" onclick="injectPerturb('EARTHQUAKE')">⚡ Terremoto</button>
+      <button class="danger" onclick="injectPerturb('SUPERCELL_STORM')">🌪 Tempestade</button>
+      <button class="danger" onclick="injectPerturb('SOLAR_FLARE')">☀ Erupção Solar</button>
+      <button onclick="resetWorld()">↺ Reset</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="left-col">
+      <canvas id="worldCanvas" width="420" height="420"></canvas>
+      <div class="legend">
+        <div><span class="dot" style="background:#10b981"></span>Recursos & Bioma Estável</div>
+        <div><span class="dot" style="background:#f59e0b"></span>Tensão Tectônica / CAPE</div>
+        <div><span class="dot" style="background:#f43f5e"></span>Perigo Ativo (Onda de Choque)</div>
+        <div><span class="dot" style="background:#38bdf8"></span>Agente FEP (Política $\pi^*$)</div>
+      </div>
+    </section>
+
+    <section class="right-col">
+      <nav class="tabs">
+        <button class="tab-btn active" onclick="switchTab('tab-events', this)">🌍 Acontecimentos & Energia Livre</button>
+        <button class="tab-btn" onclick="switchTab('tab-chat', this)">💬 Chat Cognitivo (Agentes)</button>
+        <button class="tab-btn" onclick="switchTab('tab-peft', this)">🧠 Treino LoRA / DoRA</button>
+      </nav>
+
+      <!-- ABA 1: ACONTECIMENTOS & ENERGIA LIVRE -->
+      <div id="tab-events" class="tab-pane active">
+        <div class="card">
+          <h3>Cálculo de Energia Livre por Agente ($F$ Variacional & $G(\pi)$ Esperada)</h3>
+          <table>
+            <thead>
+              <tr>
+                <th>Agente</th>
+                <th>Pos</th>
+                <th>$F$ (nats)</th>
+                <th>$G(\pi^*)$</th>
+                <th>Risco / Ambig.</th>
+                <th>$\gamma$</th>
+                <th>Ação $\pi^*$</th>
+                <th>Adaptador</th>
+              </tr>
+            </thead>
+            <tbody id="agentsTableBody"></tbody>
+          </table>
+        </div>
+
+        <div class="card" style="flex:1; display:flex; flex-direction:column;">
+          <h3>Feed de Fenômenos Naturais Autônomos (Gatilhos por limiar & Poisson)</h3>
+          <div id="eventsList" class="event-list"></div>
+        </div>
+      </div>
+
+      <!-- ABA 2: CHAT COGNITIVO -->
+      <div id="tab-chat" class="tab-pane">
+        <div class="card" style="flex:1; display:flex; flex-direction:column;">
+          <h3>Comunicação Inter-Agentes (Rádio FEP) & Console do Operador</h3>
+          <div id="chatFeed" class="chat-feed" style="max-height: 440px;"></div>
+        </div>
+        <div class="chat-input-bar">
+          <select id="chatTarget">
+            <option value="Aether-01">Aether-01 (Explorador)</option>
+            <option value="Gaia-02">Gaia-02 (Guardiã)</option>
+            <option value="Helios-03">Helios-03 (Geomagnético)</option>
+            <option value="Lyra-04">Lyra-04 (Social)</option>
+            <option value="Orion-05">Orion-05 (Forrageador)</option>
+            <option value="Vesta-06">Vesta-06 (Reparo)</option>
+          </select>
+          <input id="chatInput" type="text" placeholder="Pergunte ao agente sobre sua Energia Livre F, crenças q(s) ou fenômenos..." onkeydown="if(event.key==='Enter') sendChat()" />
+          <button class="primary" onclick="sendChat()">Enviar</button>
+        </div>
+      </div>
+
+      <!-- ABA 3: TREINO LORA / DORA -->
+      <div id="tab-peft" class="tab-pane">
+        <div class="card">
+          <h3>Ajuste Fino Cognitivo sobre Buffer Episódico (LoRA vs. DoRA)</h3>
+          <div class="form-grid">
+            <div class="form-group">
+              <label>Arquitetura PEFT</label>
+              <select id="peftMode">
+                <option value="DoRA" selected>DoRA (Weight-Decomposed)</option>
+                <option value="LoRA">LoRA (Low-Rank Standard)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Posto (Rank r)</label>
+              <input id="peftRank" type="number" value="8" min="2" max="32" />
+            </div>
+            <div class="form-group">
+              <label>Alpha ($\alpha$)</label>
+              <input id="peftAlpha" type="number" value="16" min="2" max="64" />
+            </div>
+            <div class="form-group">
+              <label>Épocas</label>
+              <input id="peftEpochs" type="number" value="15" min="3" max="60" />
+            </div>
+          </div>
+          <button class="primary" onclick="runPeftTraining()">🚀 Treinar e Implantar Adaptador nos Agentes</button>
+        </div>
+
+        <div class="card">
+          <h3>Curva de Perda & Decomposição Magnitude / Direção</h3>
+          <svg id="lossChart" viewBox="0 0 600 150"></svg>
+          <div id="peftMetrics" style="margin-top:10px; font-size:12px; color:var(--muted);">
+            Nenhum treinamento executado nesta sessão ainda.
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let autoTimer = null;
+
+    function switchTab(tabId, btn) {
+      document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById(tabId).classList.add('active');
+      btn.classList.add('active');
+    }
+
+    async function apiPost(url, body = {}) {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      renderAll(data);
+    }
+
+    async function fetchState() {
+      const res = await fetch('/api/state');
+      const data = await res.json();
+      renderAll(data);
+    }
+
+    function stepWorld(ticks = 1) { apiPost('/api/step', { ticks }); }
+    function resetWorld() { apiPost('/api/reset', {}); }
+    function injectPerturb(type) {
+      const x = Math.floor(Math.random() * 10) + 1;
+      const y = Math.floor(Math.random() * 10) + 1;
+      apiPost('/api/perturb', { type, x, y });
+    }
+
+    function toggleAuto() {
+      const btn = document.getElementById('btnAuto');
+      if (autoTimer) {
+        clearInterval(autoTimer);
+        autoTimer = null;
+        btn.textContent = '▶ Auto';
+      } else {
+        autoTimer = setInterval(() => stepWorld(1), 900);
+        btn.textContent = '⏸ Pausar';
+      }
+    }
+
+    function sendChat() {
+      const input = document.getElementById('chatInput');
+      const target = document.getElementById('chatTarget').value;
+      const message = input.value.trim();
+      if (!message) return;
+      input.value = '';
+      apiPost('/api/chat', { target, message });
+    }
+
+    function runPeftTraining() {
+      const mode = document.getElementById('peftMode').value;
+      const rank = parseInt(document.getElementById('peftRank').value, 10);
+      const alpha = parseFloat(document.getElementById('peftAlpha').value);
+      const epochs = parseInt(document.getElementById('peftEpochs').value, 10);
+      apiPost('/api/train', { mode, rank, alpha, epochs, learning_rate: 0.018 });
+    }
+
+    function renderAll(state) {
+      document.getElementById('kpiTick').textContent = state.tick;
+      document.getElementById('kpiFlux').textContent = state.geomagnetic_flux.toFixed(3);
+      document.getElementById('kpiFE').textContent = state.mean_free_energy.toFixed(3);
+      document.getElementById('kpiEvents').textContent = state.events.length;
+
+      renderCanvas(state);
+      renderAgents(state.agents);
+      renderEvents(state.events);
+      renderChat(state.chat);
+      if (state.peft_status && state.peft_status.trained) {
+        renderPeft(state.peft_status);
+      }
+    }
+
+    function renderCanvas(state) {
+      const canvas = document.getElementById('worldCanvas');
+      const ctx = canvas.getContext('2d');
+      const W = state.width, H = state.height;
+      const cw = canvas.width / W, ch = canvas.height / H;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      for (const c of state.grid) {
+        const g = Math.floor(80 + 130 * c.resource);
+        const r = Math.floor(20 + 225 * Math.max(c.hazard, c.tectonic * 0.45));
+        const b = Math.floor(45 + 110 * c.cape);
+        ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+        ctx.fillRect(c.x * cw + 1, c.y * ch + 1, cw - 2, ch - 2);
+      }
+
+      for (const ag of state.agents) {
+        const cx = (ag.x + 0.5) * cw;
+        const cy = (ag.y + 0.5) * ch;
+        ctx.beginPath();
+        ctx.arc(cx, cy, cw * 0.28, 0, Math.PI * 2);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#05101c';
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 9px sans-serif';
+        ctx.fillText(ag.name.split('-')[0], cx - 14, cy - 9);
+      }
+    }
+
+    function renderAgents(agents) {
+      const tbody = document.getElementById('agentsTableBody');
+      tbody.innerHTML = agents.map(a => `
+        <tr>
+          <td><strong>${a.name}</strong><br><span style="color:var(--muted);font-size:10px">${a.role}</span></td>
+          <td>(${a.x},${a.y})</td>
+          <td style="color:${a.fe.F > 1.3 ? 'var(--warn)' : 'var(--ok)'}"><strong>${a.fe.F.toFixed(3)}</strong></td>
+          <td>${a.fe.G.toFixed(3)}</td>
+          <td>${a.fe.pragmatic_risk.toFixed(2)} / ${a.fe.epistemic_ambiguity.toFixed(2)}</td>
+          <td>${a.fe.gamma.toFixed(2)}</td>
+          <td><span class="pill">${a.chosen_action}</span></td>
+          <td style="font-size:11px;color:var(--muted)">${a.active_adapter}</td>
+        </tr>
+      `).join('');
+    }
+
+    function renderEvents(events) {
+      const box = document.getElementById('eventsList');
+      if (!events.length) {
+        box.innerHTML = '<div style="color:var(--muted);font-size:12px;">Aguardando acúmulo crítico ou disparo estocástico Poisson...</div>';
+        return;
+      }
+      box.innerHTML = events.map(ev => `
+        <div class="event-item danger">
+          <div class="meta">
+            Tick #${ev.tick} | <strong>${ev.type}</strong>
+            ${ev.is_cascade ? '<span class="pill cascade">CASCATA MULTI-RISCO</span>' : ''}
+          </div>
+          <div>${ev.description}</div>
+          <div style="color:var(--muted);font-size:11px;margin-top:3px;">Gatilho: ${ev.trigger_reason}</div>
+        </div>
+      `).join('');
+    }
+
+    function renderChat(messages) {
+      const feed = document.getElementById('chatFeed');
+      feed.innerHTML = messages.map(m => {
+        const cls = m.channel === 'USER_DIRECT' ? 'user' : (m.channel === 'RADIO_FEP' ? 'radio' : '');
+        return `
+          <div class="chat-item ${cls}">
+            <div class="meta">Tick #${m.tick} | <strong>${m.sender}</strong> → ${m.recipient} [${m.channel}]</div>
+            <div>${m.content}</div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderPeft(st) {
+      const svg = document.getElementById('lossChart');
+      const hist = st.loss_history || [];
+      if (hist.length > 1) {
+        const maxL = Math.max(...hist), minL = Math.min(...hist);
+        const span = Math.max(1e-4, maxL - minL);
+        const pts = hist.map((v, i) => {
+          const x = 20 + (i / (hist.length - 1)) * 560;
+          const y = 130 - ((v - minL) / span) * 105;
+          return `${x.toFixed(1)},${y.toFixed(1)}`;
+        }).join(' ');
+        svg.innerHTML = `<polyline fill="none" stroke="#38bdf8" stroke-width="2.5" points="${pts}" />`;
+      }
+      document.getElementById('peftMetrics').innerHTML = `
+        <strong>Adaptador Ativo:</strong> ${st.adapter_name} (${st.mode}, r=${st.rank}, &alpha;=${st.alpha}) |
+        <strong>Backend:</strong> ${st.backend} |
+        <strong>Amostras Episódicas:</strong> ${st.samples_used} |
+        <strong>Loss:</strong> ${st.initial_loss} &rarr; <span style="color:var(--ok)">${st.final_loss}</span> |
+        <strong>Deriva de Magnitude ||&Delta;m||:</strong> ${st.magnitude_drift} |
+        <strong>Desvio Direcional:</strong> ${st.directional_shift} |
+        <strong>Bônus Precisão &gamma;:</strong> +${st.precision_boost} (${st.duration_ms} ms)
+      `;
+    }
+
+    fetchState();
+  </script>
+</body>
+</html>

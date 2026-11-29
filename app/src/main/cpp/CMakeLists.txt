@@ -1,0 +1,17 @@
+# Projeto Girassol v3.1.0 — build nativo Android (NDK r30, arm64-v8a)
+cmake_minimum_required(VERSION 3.22.1)
+project(girassol_android LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+set(GIRASSOL_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../../..)
+if(NOT EXISTS ${GIRASSOL_ROOT}/third_party/sqlite/sqlite3.c)
+  message(FATAL_ERROR "SQLite amalgamation ausente: execute tools/fetch_sqlite.sh (o CI faz isso automaticamente)")
+endif()
+include(${GIRASSOL_ROOT}/core/girassol_core.cmake)
+
+add_library(girassol SHARED ${GIRASSOL_ROOT}/core/jni/jni_bridge.cpp)
+target_link_libraries(girassol PRIVATE girassol_core log android)
+target_compile_options(girassol PRIVATE -Wall -Wextra)
+# Páginas de 16 KB (exigência Android 15+ para arm64)
+target_link_options(girassol PRIVATE "-Wl,-z,max-page-size=16384")

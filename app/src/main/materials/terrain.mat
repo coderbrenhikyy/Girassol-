@@ -1,0 +1,30 @@
+// Projeto Girassol v3.1.0 — terrain.mat (Lote 3). Compilar: matc -p mobile -a vulkan -a opengl -o terrain.filamat terrain.mat
+material {
+    name : GirassolTerrain,
+    shadingModel : lit,
+    requires : [ color ],
+    parameters : [
+        { type : float, name : wetness },
+        { type : float, name : grain }
+    ],
+    quality : default
+}
+
+fragment {
+    // Hash 2D barato para micro-variação (mesma família do grão de película do Lote 2).
+    float hash12(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
+    }
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec4 c = getColor();
+        float n = hash12(getWorldPosition().xz * 3.7) - 0.5;
+        material.baseColor = vec4(c.rgb * (1.0 + materialParams.grain * 0.15 * n), 1.0);
+        // Solo molhado: escurece e fica mais especular (Lekner & Dorf 1988, simplificado).
+        material.baseColor.rgb *= mix(1.0, 0.65, materialParams.wetness);
+        material.roughness = mix(0.92, 0.35, materialParams.wetness);
+        material.metallic = 0.0;
+    }
+}
