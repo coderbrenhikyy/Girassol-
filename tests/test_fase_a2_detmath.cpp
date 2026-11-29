@@ -1,5 +1,6 @@
 // Projeto Girassol — Fase A.2: acurácia da libm determinística (detmath) contra referência em long double,
 // e hash dourado das saídas (deve ser idêntico em ARM64 e x86-64: é o teste que prova a regra 1 para a matemática).
+#include <cfloat>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -34,22 +35,26 @@ std::uint64_t fnv(std::uint64_t h, double v) {
 }
 } // namespace
 
+// Onde long double == double (ARMv7, MSVC), a "referência" é a libm em dupla precisão, que também erra ~1 ulp:
+// a diferença medida soma os dois erros. Nesses alvos a tolerância ganha 1 ulp (a do arredondamento da referência).
+constexpr double kRefSlack = (LDBL_MANT_DIG > 53) ? 0.0 : 1.0;
+
 TEST(faseA2_detmath_acuracia_vs_long_double) {
     Acc a;
-    a = sweep(dm::exp, [](long double x) { return expl(x); }, -700, 700, 200000);          rep("exp", a, 2.0);   CHECK(a.maxUlp < 2.0);
-    a = sweep(dm::exp, [](long double x) { return expl(x); }, -1, 1, 100000);              rep("exp[-1,1]", a, 2.0); CHECK(a.maxUlp < 2.0);
-    a = sweep(dm::log, [](long double x) { return logl(x); }, 1e-300, 1e300, 20000);       rep("log", a, 3.0);   CHECK(a.maxUlp < 3.0);
-    a = sweep(dm::log, [](long double x) { return logl(x); }, 0.5, 2.0, 100000);           rep("log[.5,2]", a, 3.0); CHECK(a.maxUlp < 3.0);
-    a = sweep(dm::sin, [](long double x) { return sinl(x); }, -1000, 1000, 400000);        rep("sin", a, 3.0);   CHECK(a.maxUlp < 3.0);
-    a = sweep(dm::cos, [](long double x) { return cosl(x); }, -1000, 1000, 400000);        rep("cos", a, 3.0);   CHECK(a.maxUlp < 3.0);
-    a = sweep(dm::tan, [](long double x) { return tanl(x); }, -1.5, 1.5, 100000);          rep("tan", a, 4.0);   CHECK(a.maxUlp < 4.0);
-    a = sweep(dm::atan, [](long double x) { return atanl(x); }, -50, 50, 100000);          rep("atan", a, 3.0);  CHECK(a.maxUlp < 3.0);
-    a = sweep(dm::tanh, [](long double x) { return tanhl(x); }, -10, 10, 100000);          rep("tanh", a, 4.0);  CHECK(a.maxUlp < 4.0);
-    a = sweep(dm::cbrt, [](long double x) { return cbrtl(x); }, -1e6, 1e6, 100000);        rep("cbrt", a, 2.0);  CHECK(a.maxUlp < 2.0);
-    a = sweep(dm::expm1, [](long double x) { return expm1l(x); }, -5, 5, 100000);          rep("expm1", a, 3.0); CHECK(a.maxUlp < 3.0);
-    a = sweep(dm::log1p, [](long double x) { return log1pl(x); }, -0.99, 100, 100000);     rep("log1p", a, 4.0); CHECK(a.maxUlp < 4.0);
-    a = sweep(dm::log2, [](long double x) { return log2l(x); }, 1e-10, 1e10, 100000);      rep("log2", a, 4.0);  CHECK(a.maxUlp < 4.0);
-    a = sweep(dm::log10, [](long double x) { return log10l(x); }, 1e-10, 1e10, 100000);    rep("log10", a, 4.0); CHECK(a.maxUlp < 4.0);
+    a = sweep(dm::exp, [](long double x) { return expl(x); }, -700, 700, 200000);          rep("exp", a, 2.0);   CHECK(a.maxUlp < 2.0 + kRefSlack);
+    a = sweep(dm::exp, [](long double x) { return expl(x); }, -1, 1, 100000);              rep("exp[-1,1]", a, 2.0); CHECK(a.maxUlp < 2.0 + kRefSlack);
+    a = sweep(dm::log, [](long double x) { return logl(x); }, 1e-300, 1e300, 20000);       rep("log", a, 3.0);   CHECK(a.maxUlp < 3.0 + kRefSlack);
+    a = sweep(dm::log, [](long double x) { return logl(x); }, 0.5, 2.0, 100000);           rep("log[.5,2]", a, 3.0); CHECK(a.maxUlp < 3.0 + kRefSlack);
+    a = sweep(dm::sin, [](long double x) { return sinl(x); }, -1000, 1000, 400000);        rep("sin", a, 3.0);   CHECK(a.maxUlp < 3.0 + kRefSlack);
+    a = sweep(dm::cos, [](long double x) { return cosl(x); }, -1000, 1000, 400000);        rep("cos", a, 3.0);   CHECK(a.maxUlp < 3.0 + kRefSlack);
+    a = sweep(dm::tan, [](long double x) { return tanl(x); }, -1.5, 1.5, 100000);          rep("tan", a, 4.0);   CHECK(a.maxUlp < 4.0 + kRefSlack);
+    a = sweep(dm::atan, [](long double x) { return atanl(x); }, -50, 50, 100000);          rep("atan", a, 3.0);  CHECK(a.maxUlp < 3.0 + kRefSlack);
+    a = sweep(dm::tanh, [](long double x) { return tanhl(x); }, -10, 10, 100000);          rep("tanh", a, 4.0);  CHECK(a.maxUlp < 4.0 + kRefSlack);
+    a = sweep(dm::cbrt, [](long double x) { return cbrtl(x); }, -1e6, 1e6, 100000);        rep("cbrt", a, 2.0);  CHECK(a.maxUlp < 2.0 + kRefSlack);
+    a = sweep(dm::expm1, [](long double x) { return expm1l(x); }, -5, 5, 100000);          rep("expm1", a, 3.0); CHECK(a.maxUlp < 3.0 + kRefSlack);
+    a = sweep(dm::log1p, [](long double x) { return log1pl(x); }, -0.99, 100, 100000);     rep("log1p", a, 4.0); CHECK(a.maxUlp < 4.0 + kRefSlack);
+    a = sweep(dm::log2, [](long double x) { return log2l(x); }, 1e-10, 1e10, 100000);      rep("log2", a, 4.0);  CHECK(a.maxUlp < 4.0 + kRefSlack);
+    a = sweep(dm::log10, [](long double x) { return log10l(x); }, 1e-10, 1e10, 100000);    rep("log10", a, 4.0); CHECK(a.maxUlp < 4.0 + kRefSlack);
     // pow: x em [0.01,100], y em [-3.7, 3.7] não inteiro
     double worst = 0;
     for (int i = 1; i <= 400; ++i)
@@ -59,7 +64,7 @@ TEST(faseA2_detmath_acuracia_vs_long_double) {
             worst = std::max(worst, std::fabs(static_cast<double>((dm::pow(x, y) - r) / r)) / kEps);
         }
     std::printf("  [VAL] detmath::pow      erro máx. = %.2f ulp (tol 16)\n", worst);
-    CHECK(worst < 16.0);
+    CHECK(worst < 16.0 + kRefSlack);
     // hypot e casos especiais
     CHECK_NEAR(dm::hypot(3e200, 4e200) / 5e200, 1.0, 1e-15);
     CHECK(dm::log2(1024.0) == 10.0 && dm::log2(0.125) == -3.0);
