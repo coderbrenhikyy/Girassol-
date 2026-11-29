@@ -14,6 +14,8 @@ case "$ARCH" in
   *) echo "arquitetura desconhecida"; exit 2 ;;
 esac
 OUT="$ROOT/build-cross-$ARCH"; mkdir -p "$OUT/obj"; cd "$OUT"
+# Cabeçalho alterado ⇒ recompila tudo (objetos antigos com outro layout de classe violariam a ODR e travariam em free()).
+if [[ -f obj/.stamp ]] && [[ -n "$(find "$ROOT/core/include" "$ROOT/tests" -name '*.hpp' -newer obj/.stamp -print -quit)" ]]; then rm -f obj/*.o; fi
 FLAGS=(-std=c++20 -O2 -ffp-contract=off -Wall -Wextra -Wpedantic -Wshadow -I"$ROOT/core/include" -I"$ROOT/core" -I"$ROOT/third_party/sqlite" -I"$ROOT/tests")
 # C: sqlite + zlib
 for f in "$ROOT/third_party/sqlite/sqlite3.c" "$ZLIB_DIR"/{adler32,crc32,deflate,infback,inffast,inflate,inftrees,trees,zutil,compress,uncompr,gzclose,gzlib,gzread,gzwrite}.c; do
@@ -27,6 +29,7 @@ for f in $SRC $TESTS; do
   [[ "$o" -nt "$f" ]] || "$CXX" "${FLAGS[@]}" -Werror -c "$f" -o "$o" &
   while (( $(jobs -r | wc -l) >= $(nproc) )); do wait -n; done
 done; wait
-"$CXX" -static -o girassol_tests obj/*.o -lpthread
+"$CXX" -static -o girassol_tests obj/*.o -Wl,--whole-archive -lpthread -Wl,--no-whole-archive
+touch obj/.stamp
 echo "linkado: $(file -b girassol_tests | cut -c1-60)"
 "$QEMU" ./girassol_tests $FILTER | tail -25
