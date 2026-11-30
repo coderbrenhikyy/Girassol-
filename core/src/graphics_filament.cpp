@@ -383,6 +383,10 @@ public:
         view_->setDynamicResolutionOptions(dr);
         View::ScreenSpaceReflectionsOptions ssr; ssr.enabled = t.ssr; ssr.maxDistance = 120.0f; ssr.thickness = 0.4f;
         view_->setScreenSpaceReflectionsOptions(ssr);
+        // TAA (8/12 GB): resolve o serrilhado de grama, raminhos e cristas; com ele o FXAA fica desligado
+        View::TemporalAntiAliasingOptions taa; taa.enabled = t.taa; taa.feedback = 0.12f; taa.filterWidth = 1.0f;
+        view_->setTemporalAntiAliasingOptions(taa);
+        view_->setAntiAliasing(t.taa ? View::AntiAliasing::NONE : View::AntiAliasing::FXAA);
         View::AmbientOcclusionOptions ao; ao.enabled = t.gtao || t.shadowMapSize >= 1024; ao.radius = 1.2f; ao.intensity = 1.0f;
         ao.aoType = t.gtao ? View::AmbientOcclusionOptions::AmbientOcclusionType::GTAO : View::AmbientOcclusionOptions::AmbientOcclusionType::SAO;
         ao.quality = t.gtao ? QualityLevel::MEDIUM : QualityLevel::LOW;
@@ -394,7 +398,8 @@ public:
             so.mapSize = static_cast<uint32_t>(t.shadowMapSize);
             so.shadowCascades = static_cast<uint8_t>(std::clamp(t.shadowCascades, 1, 4));
             so.shadowFar = 900.0f;
-            so.screenSpaceContactShadows = t.contactShadows;
+            so.screenSpaceContactShadows = t.contactShadows;   // micro-sombras: pedras e tufos assentam no chão
+            so.stepCount = 8; so.maxShadowDistance = 0.45f;
             lm.setShadowOptions(li, so);
         }
         // ACES (filme) no mundo continental

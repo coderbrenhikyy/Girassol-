@@ -8,7 +8,13 @@
 
 namespace girassol::gfx {
 
+/// Rock: fBm + fraturas celulares (Worley F2−F1: fissuras finas e nítidas). Bark: sulcos verticais.
+/// (Os seixos de margem são celulares no próprio shader do terreno: sem texturas extras.)
 enum class ProcSurface : std::uint8_t { Rock = 0, Bark = 1 };
+
+/// Ruído celular de Worley periódico: distâncias ao 1º e 2º ponto mais próximos (em unidades de célula).
+struct Worley { float f1 = 0, f2 = 0; };
+[[nodiscard]] Worley tileWorley(float u, float v, int cells, std::uint32_t salt = 0) noexcept;
 
 /// Duas imagens RGBA8 de lado `res`:
 ///  • albedo: RGB = cor (sRGB), A = altura (0..255)

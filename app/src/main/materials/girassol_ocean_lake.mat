@@ -2,7 +2,8 @@
 // Mar e lagos: refração em espaço de tela com absorção de Beer–Lambert pela profundidade real (CUSTOM0.x = superfície
 // − terreno): areia e seixos visíveis no raso (0,1–2 m), verde-esmeralda/turquesa (2–15 m), azul-marinho (> 25 m).
 // Fresnel de Schlick + IBL do céu dinâmico (+ SSR nos perfis 8/12 GB) para o espelho crepuscular; ondas de Gerstner
-// multi-espectro acopladas ao vento; espuma na arrebentação; anéis de gotas de chuva.
+// multi-espectro acopladas ao vento; espuma celular (Worley: bolhas e rendas) na arrebentação e nas cristas; brilho
+// subsuperficial verde-azulado nas cristas finas quando se olha contra o sol; anéis de gotas de chuva.
 material {
     name : GirassolOceanLake,
     shadingModel : lit,
@@ -13,7 +14,8 @@ material {
         { type : float, name : timeSec },
         { type : float, name : windSpeed },
         { type : float2, name : windDir },
-        { type : float, name : rain }
+        { type : float, name : rain },
+        { type : float3, name : sunDir }       // vetor PARA o sol (espaço do mundo)
     ],
     variables : [ waveN, custom ],
     quality : high
@@ -50,12 +52,32 @@ vertex {
         gerstner(p, tau * vec2(floor(base.x * 4.0 + 0.5) - 5.0, floor(base.y * 4.0 + 0.5) + 7.0), a * 0.10, 0.5, t, spacing, off, dn);
         gerstner(p, tau * vec2(floor(base.x * 9.0 + 0.5) + 11.0, floor(base.y * 9.0 + 0.5) - 13.0), a * 0.04, 0.4, t, spacing, off, dn);
         material.worldPosition.xyz += vec3(off.x, off.y, -off.z);
-        material.waveN = vec4(normalize(vec3(dn.x, dn.y, -dn.z)), 0.0);
+        // w = altura relativa da onda (−1 cavado … +1 crista) para o brilho subsuperficial e a espuma das cristas
+        material.waveN = vec4(normalize(vec3(dn.x, dn.y, -dn.z)), clamp(off.y / max(a * 0.9, 1e-3), -1.0, 1.0));
     }
 }
 
 fragment {
     float hash12(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+    vec2 hash22(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.xx + p3.yz) * p3.zy); }
+    vec2 worley2(vec2 p, float t, float per) {
+        vec2 i = floor(p), f = fract(p); float d1 = 8.0, d2 = 8.0;
+        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+            vec2 g = vec2(float(x), float(y)); vec2 o = hash22(mod(i + g, per));
+            o = 0.5 + 0.4 * sin(t + 6.2831853 * o);
+            vec2 r = g + o - f; float d = dot(r, r);
+            if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
+        }
+        return sqrt(vec2(d1, d2));
+    }
+    // espuma: renda de bordas celulares (F2 − F1) + bolhas pequenas (F1 baixo), em duas escalas
+    float foamCells(vec2 uv, float t) {
+        vec2 a = worley2(uv * 1.5 + vec2(t * 0.11, t * 0.07), t * 0.6, 768.0);     // 512 m × 1,5 = 768 células
+        vec2 b = worley2(uv * 4.0 - vec2(t * 0.15, -t * 0.09), t * 0.9, 2048.0);
+        float lace = 1.0 - smoothstep(0.02, 0.16, a.y - a.x);
+        float bubbles = 1.0 - smoothstep(0.08, 0.28, b.x);
+        return clamp(lace * 0.75 + bubbles * 0.5, 0.0, 1.0);
+    }
     vec2 ripples(vec2 xz, float t) {
         vec2 g = xz * 1.6; vec2 cell = floor(g); vec2 f = fract(g) - 0.5;
         float h = hash12(cell); float ph = fract(t * 1.3 + h); float r = length(f);
@@ -78,15 +100,24 @@ fragment {
         float pathLen = depth * 1.6;                                  // ida e volta oblíqua
         vec3 T = exp(-sigma * pathLen);
         vec3 scatter = mix(vec3(0.04, 0.25, 0.22), vec3(0.01, 0.06, 0.16), clamp(depth / 30.0, 0.0, 1.0));   // turquesa → marinho
-        // espuma: arrebentação no raso e cristas com vento forte
-        float foam = smoothstep(1.2, 0.2, depth) * (0.5 + 0.5 * sin(uv.x * 0.9 + uv.y * 0.7 - t * 1.4));
-        foam = max(foam, smoothstep(14.0, 24.0, materialParams.windSpeed) * smoothstep(0.65, 0.95, hash12(floor(uv * 0.5 + t * 0.2))));
-        material.baseColor = vec4(mix(scatter, vec3(0.92), foam * 0.85), 1.0);
+        // espuma celular: arrebentação no raso (pulsando com o espraiamento) e cristas quebrando com vento forte
+        float cells = dist < 400.0 ? foamCells(uv, t) : 0.5;
+        float surge = 0.5 + 0.5 * sin(uv.x * 0.9 + uv.y * 0.7 - t * 1.4);
+        float foam = smoothstep(1.2, 0.15, depth) * smoothstep(0.35, 0.8, cells * 0.75 + surge * 0.45);
+        float crest = clamp(variable_waveN.w, 0.0, 1.0);
+        foam = max(foam, smoothstep(12.0, 24.0, materialParams.windSpeed) * smoothstep(0.55, 0.95, crest) * smoothstep(0.4, 0.75, cells));
+        // brilho subsuperficial: a luz atravessa a crista fina e sai verde-azulada na direção de quem olha contra o sol
+        vec3 toSun = materialParams.sunDir / max(length(materialParams.sunDir), 1e-4);
+        float back = pow(clamp(dot(-getWorldViewVector(), toSun), 0.0, 1.0), 4.0) * smoothstep(-0.05, 0.25, toSun.y);
+        scatter += vec3(0.05, 0.28, 0.22) * back * smoothstep(0.1, 0.9, crest) * clamp(depth / 2.0, 0.0, 1.0);
+        vec3 wc = mix(scatter, vec3(0.92), foam * 0.85);
+        if (any(isnan(wc)) || isnan(foam)) { wc = vec3(0.02, 0.1, 0.12); foam = 0.0; }   // um NaN contaminaria o histórico do TAA/SSR
+        material.baseColor = vec4(clamp(wc, vec3(0.0), vec3(1.0)), 1.0);
         material.transmission = (1.0 - foam) * clamp(dot(T, vec3(0.333)) * 1.4, 0.0, 1.0);
         material.absorption = sigma;
         material.microThickness = clamp(pathLen, 0.001, 60.0);
         material.ior = 1.333;
-        material.roughness = mix(0.035, 0.6, foam);
+        material.roughness = mix(0.06, 0.6, foam);   // ≥ 0,06: micro-ondulação abaixo do pixel; o reflexo do sol não satura o fp16 (Inf → bloom)
         material.metallic = 0.0;
         material.reflectance = 0.5;   // F0 ≈ 0,02 (água) via Schlick
     }

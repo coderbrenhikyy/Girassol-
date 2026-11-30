@@ -88,11 +88,33 @@ TEST(proctex_rocha_e_casca_periodicas_validas_e_deterministicas) {
         CHECK_MSG(edge < 2.0 * inner + 64.0, "borda " + std::to_string(edge) + " interno " + std::to_string(inner));
         // normal tangente: perto do plano em média; rugosidade alta (rocha/casca não são brilhantes)
         double nz = 0, rough = 0;
-        for (std::size_t i = 0; i < 64u * 64u; ++i) { nz += std::abs(t.detail[i * 4] - 128) + std::abs(t.detail[i * 4 + 1] - 128); rough += t.detail[i * 4 + 3]; }
-        CHECK(nz / (64.0 * 64.0) < 90.0);
+        const ProcTexture tr = synthesizeSurface(kind, 256);   // resolução próxima da usada (o relevo por pixel cai com a resolução)
+        for (std::size_t i = 0; i < 256u * 256u; ++i) nz += std::abs(tr.detail[i * 4] - 128) + std::abs(tr.detail[i * 4 + 1] - 128);
+        for (std::size_t i = 0; i < 64u * 64u; ++i) rough += t.detail[i * 4 + 3];
+        CHECK(nz / (256.0 * 256.0) < 70.0);
         CHECK(rough / (64.0 * 64.0) > 170.0);
         CHECK(synthesizeSurface(kind, 64).albedo == t.albedo);
     }
+}
+
+TEST(proctex_worley_celular_fraturas_nitidas) {
+    // F1 ≤ F2, periodicidade exata e distâncias limitadas (pontos em todas as células)
+    double maxF1 = 0;
+    for (int k = 0; k < 400; ++k) {
+        const float u = static_cast<float>(k % 20) / 20.0f + 0.013f, v = static_cast<float>(k / 20) / 20.0f + 0.007f;
+        const Worley a = tileWorley(u, v, 8, 1), b = tileWorley(u + 1.0f, v - 1.0f, 8, 1);
+        CHECK(a.f1 <= a.f2 + 1e-6f);
+        CHECK(std::fabs(a.f1 - b.f1) < 1e-3f && std::fabs(a.f2 - b.f2) < 1e-3f);
+        maxF1 = std::max(maxF1, static_cast<double>(a.f1));
+    }
+    CHECK(maxF1 < 1.5);
+    // rocha: fissuras nítidas — saltos de altura grandes entre vizinhos (bordas duras), ausentes num fBm suave
+    const ProcTexture r = synthesizeSurface(ProcSurface::Rock, 256);
+    int sharp = 0;
+    for (std::uint32_t y = 0; y < 256; ++y) for (std::uint32_t x = 1; x < 256; ++x)
+        if (std::abs(r.albedo[(y * 256 + x) * 4 + 3] - r.albedo[(y * 256 + x - 1) * 4 + 3]) > 24) ++sharp;
+    std::printf("    rocha: %d bordas nítidas (fissuras celulares)\n", sharp);
+    CHECK(sharp > 500 && sharp < 20000);   // fissuras são linhas: no máximo ~30 % dos pixels de borda
 }
 
 TEST(agua_beer_lambert_raso_visivel_fundo_azul_marinho) {
@@ -111,6 +133,7 @@ TEST(perfis_4_8_12_gb_conforme_especificacao) {
     CHECK(std::fabs(a.dynResMin - 0.60f) < 1e-6f && std::fabs(a.dynResMax - 0.85f) < 1e-6f);
     // aquecido: o SSR desliga (resolução dinâmica e SSR são exclusivos no backend)
     CHECK(!continentalTierForRam(8.0, true).ssr && continentalTierForRam(8.0, false).ssr);
+    CHECK(!a.taa && b.taa && c.taa && b.contactShadows && c.contactShadows && !a.contactShadows);
     CHECK(b.instanceBudget == 260000 && b.volumetricSteps == 56 && b.pomSteps == 16 && b.shadowMapSize == 2048 && b.shadowCascades == 3 && b.ssr && b.gtao);
     CHECK(c.instanceBudget == 850000 && c.volumetricSteps == 96 && c.pomSteps == 32 && c.shadowMapSize == 4096 && c.shadowCascades == 4 && c.contactShadows);
     CHECK(a.maxNodes < b.maxNodes && b.maxNodes < c.maxNodes);

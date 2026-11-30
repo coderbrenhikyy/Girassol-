@@ -170,3 +170,22 @@ TEST(rochas_facetadas_por_fratura_malha_fechada_e_nao_elipsoidal) {
         CHECK(r.radius <= 1.2f);
     }
 }
+
+TEST(botanica_normais_esfericas_da_copa_e_oclusao_interna) {
+    for (auto sp : {bot::Species::AlpinePine, bot::Species::Broadleaf}) {
+        bot::TreeParams p; p.species = sp; p.height = 15.0f; p.seed = 5;
+        const bot::TreeModel t = bot::generateTree(p);
+        double sumDot = 0; int n = 0; float occIn = 1, occOut = 0;
+        for (const auto& v : t.leaves) {
+            const bot::V3 d{v.pos.x - t.crownCenter.x, v.pos.y - t.crownCenter.y, v.pos.z - t.crownCenter.z};
+            const float l = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+            if (l < 0.2f) continue;
+            sumDot += (d.x * v.normal.x + d.y * v.normal.y + d.z * v.normal.z) / l; ++n;
+            const float rr = std::sqrt(d.x * d.x / (t.crownHalf.x * t.crownHalf.x) + d.y * d.y / (t.crownHalf.y * t.crownHalf.y) + d.z * d.z / (t.crownHalf.z * t.crownHalf.z));
+            if (rr < 0.3f) occIn = std::min(occIn, v.g); else if (rr > 0.9f) occOut = std::max(occOut, v.g);
+        }
+        std::printf("    %s: normais para fora da copa (cos médio %.2f), folha interna %.2f vs externa %.2f\n", bot::speciesName(sp), sumDot / n, occIn, occOut);
+        CHECK(sumDot / n > 0.6);          // a luz envolve a copa como volume
+        CHECK(occIn < occOut);            // miolo da copa mais escuro
+    }
+}

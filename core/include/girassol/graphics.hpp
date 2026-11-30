@@ -27,6 +27,7 @@ struct ContinentalTier {
     int shadowMapSize = 2048;
     int shadowCascades = 3;
     bool ssr = true, gtao = true, contactShadows = false;
+    bool taa = false;              // anti-aliasing temporal (folhagem e grama sem serrilhado; substitui o FXAA)
     float dynResMin = 0.80f, dynResMax = 1.0f;
     float treeNear = 140.0f, treeFar = 700.0f, grassRadius = 140.0f;
     int bladesPerPatch = 260;

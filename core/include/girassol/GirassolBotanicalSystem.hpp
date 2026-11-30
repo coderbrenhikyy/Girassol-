@@ -24,6 +24,9 @@ struct Fork {                                    // registro de cada bifurcaçã
     std::vector<float> childRadii;
 };
 
+/// Peso da direção radial da copa nas normais das folhas (0 = cartão plano, 1 = esfera pura).
+constexpr float kCrownNormalBlend = 0.75f;
+
 struct TreeModel {
     Species species = Species::Broadleaf;
     float height = 0, crownRadius = 0, trunkRadius = 0;
@@ -33,6 +36,7 @@ struct TreeModel {
     std::vector<std::uint32_t> leafIndices;      // 6 índices por folha (2 triângulos)
     std::vector<Fork> forks;
     std::uint32_t branchCount = 0;
+    V3 crownCenter, crownHalf;                   // elipsoide envolvente da copa (normais esféricas das folhas)
     /// Raminhos (quads) — cada um recortado no shader com várias folhas.
     [[nodiscard]] std::uint32_t leafCount() const noexcept { return static_cast<std::uint32_t>(leaves.size() / 4); }
     /// Folhas/acículas individuais desenhadas: 7 por raminho de folhosa, 24 por ramo de conífera.

@@ -199,11 +199,11 @@ ContinentalTier continentalTierForRam(double ramGb, bool throttled) {
         t.treeNear = 60.0f; t.treeFar = 350.0f; t.grassRadius = 60.0f; t.bladesPerPatch = 120; t.maxNodes = 280;
     } else if (ramGb < 11.0) {  // 8 GB — Exynos/Mali
         t.name = "8 GB"; t.maxLodLevel = 14; t.meshStride = 1; t.lodRange = 1.25; t.maxNodes = 420; t.instanceBudget = 260000; t.volumetricSteps = 56; t.pomSteps = 16;
-        t.shadowMapSize = 2048; t.shadowCascades = 3; t.ssr = true; t.gtao = true; t.contactShadows = false; t.dynResMin = 0.80f; t.dynResMax = 1.0f;
+        t.shadowMapSize = 2048; t.shadowCascades = 3; t.ssr = true; t.gtao = true; t.contactShadows = true; t.taa = true; t.dynResMin = 0.80f; t.dynResMax = 1.0f;
         t.treeNear = 140.0f; t.treeFar = 700.0f; t.grassRadius = 140.0f; t.bladesPerPatch = 260;
     } else {                    // 12 GB+ — Dimensity/Immortalis
         t.name = "12 GB+"; t.maxLodLevel = 15; t.meshStride = 1; t.lodRange = 1.5; t.maxNodes = 600; t.instanceBudget = 850000; t.volumetricSteps = 96; t.pomSteps = 32;
-        t.shadowMapSize = 4096; t.shadowCascades = 4; t.ssr = true; t.gtao = true; t.contactShadows = true; t.dynResMin = 0.95f; t.dynResMax = 1.0f;
+        t.shadowMapSize = 4096; t.shadowCascades = 4; t.ssr = true; t.gtao = true; t.contactShadows = true; t.taa = true; t.dynResMin = 0.95f; t.dynResMax = 1.0f;
         t.treeNear = 250.0f; t.treeFar = 1200.0f; t.grassRadius = 140.0f; t.bladesPerPatch = 420;
     }
     // SSR e resolução dinâmica são exclusivos (no Filament 1.81 o SSR reprojeta o histórico com a escala errada quando ela

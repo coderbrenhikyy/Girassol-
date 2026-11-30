@@ -614,6 +614,9 @@ struct ContinentalScene::Impl {
             const japan::Sample s = v.world->sample(x, y, 2.0);
             const bool grassy = s.biome == japan::Biome::CorridorPlain || s.biome == japan::Biome::ForestHills || (s.biome == japan::Biome::Alpine && s.elevation < 1900);
             if (!grassy || s.elevation < 1.0) continue;
+            bool beach = false;   // praia de cascalho dos lagos: sem grama até ~1,8 m acima da água
+            for (const auto& Lk : v.world->lakes()) if (std::hypot(x - Lk.x, y - Lk.y) < Lk.radius * 1.1 && s.elevation - Lk.surface < 1.8) { beach = true; break; }
+            if (beach) continue;
             const double ground = s.elevation + (v.local ? v.local->deltaAt(x, y) : 0.0);
             const float scale = static_cast<float>((0.8 + 0.4 * ((h >> 40) & 0xFF) / 255.0) * (1.0 + c.first / R));   // tufos mais largos ao longe
             const float th = static_cast<float>(((h >> 48) & 0xFF) / 255.0 * 6.2831853);
@@ -998,6 +1001,8 @@ void ContinentalScene::update(const ContinentalView& v, Camera& camera, const Su
     d.miTerrain->setParameter("wetness", std::clamp(rainMmH / 6.0f, 0.0f, 1.0f));
     d.miTerrain->setParameter("timeSec", t);
     d.miTerrain->setParameter("camAlt", static_cast<float>(v.camZ));
+    // cáusticas no leito raso: proporcionais ao sol direto (somem com o céu encoberto e à noite)
+    d.miTerrain->setParameter("caustics", std::clamp(sun.elevation * 3.0f, 0.0f, 1.0f) * std::clamp(1.0f - cloudCover, 0.0f, 1.0f));
     d.miTerrain->setParameter("wind", float3{0});
     d.miTerrain->setParameter("vortex", float4{0, 0, 0, 1});
     d.miTerrain->setParameter("vortexStrength", 0.0f);
@@ -1006,6 +1011,7 @@ void ContinentalScene::update(const ContinentalView& v, Camera& camera, const Su
         d.miWater->setParameter("windSpeed", std::max(windSpeed, 3.0f));
         d.miWater->setParameter("windDir", float2{static_cast<float>(wu), static_cast<float>(wv)});
         d.miWater->setParameter("rain", rainMmH);
+        d.miWater->setParameter("sunDir", normalize(float3{sun.dir.x, sun.dir.y, sun.dir.z}));
     }
     // vórtice mais próximo (tornado ou tromba) para vegetação, partículas e nuvens
     const meso::SevereEvent* vortex = nullptr; double vd = 1e18;

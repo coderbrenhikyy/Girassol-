@@ -211,6 +211,24 @@ TreeModel generateTree(const TreeParams& p) {
     for (const auto& v : m.leaves) { maxR = std::max(maxR, std::sqrt(v.pos.x * v.pos.x + v.pos.z * v.pos.z)); maxY = std::max(maxY, v.pos.y); }
     m.crownRadius = maxR;
     m.height = std::max(maxY, p.height * 0.5f);
+    // normais esféricas da copa: cada raminho mistura a sua normal com a direção radial do elipsoide da copa, para a
+    // luz (difusa, sombra e translucidez) envolver a copa como um volume único em vez de iluminar cartões recortados
+    if (!m.leaves.empty()) {
+        V3 lo{1e9f, 1e9f, 1e9f}, hi{-1e9f, -1e9f, -1e9f};
+        for (const auto& v : m.leaves) { lo = V3{std::min(lo.x, v.pos.x), std::min(lo.y, v.pos.y), std::min(lo.z, v.pos.z)}; hi = V3{std::max(hi.x, v.pos.x), std::max(hi.y, v.pos.y), std::max(hi.z, v.pos.z)}; }
+        m.crownCenter = mul(add(lo, hi), 0.5f);
+        m.crownHalf = V3{std::max(0.3f, (hi.x - lo.x) * 0.5f), std::max(0.3f, (hi.y - lo.y) * 0.5f), std::max(0.3f, (hi.z - lo.z) * 0.5f)};
+        for (auto& v : m.leaves) {
+            const V3 d = sub(v.pos, m.crownCenter);
+            // gradiente do elipsoide (x²/a² + …): normal exata da superfície envolvente
+            const V3 g = norm(V3{d.x / (m.crownHalf.x * m.crownHalf.x), d.y / (m.crownHalf.y * m.crownHalf.y) + 0.15f / m.crownHalf.y, d.z / (m.crownHalf.z * m.crownHalf.z)});
+            v.normal = norm(add(mul(v.normal, 1.0f - kCrownNormalBlend), mul(g, kCrownNormalBlend)));
+            // oclusão interna da copa no canal verde (menos luz do céu no miolo): 0,45 no centro → 1 na borda
+            const float rr = std::sqrt(d.x * d.x / (m.crownHalf.x * m.crownHalf.x) + d.y * d.y / (m.crownHalf.y * m.crownHalf.y) + d.z * d.z / (m.crownHalf.z * m.crownHalf.z));
+            const float occ = 0.45f + 0.55f * std::clamp(rr, 0.0f, 1.0f);
+            v.r *= occ; v.g *= occ; v.b *= occ;
+        }
+    }
     return m;
 }
 

@@ -40,19 +40,24 @@ float tileFbm(float u, float v, int basePeriod, int octaves) {
     for (int o = 0; o < octaves; ++o) { s += amp * tileNoise(u, v, p); norm += amp; amp *= 0.5f; p *= 2; }
     return s / norm;
 }
-float tileVoronoi(float u, float v, int cells) {
+}
+
+Worley tileWorley(float u, float v, int cells, std::uint32_t salt) noexcept {
     const float x = u * static_cast<float>(cells), y = v * static_cast<float>(cells);
     const int xi = static_cast<int>(std::floor(x)), yi = static_cast<int>(std::floor(y));
-    float best = 9.0f;
-    for (int dy = -1; dy <= 1; ++dy)
-        for (int dx = -1; dx <= 1; ++dx) {
+    float d1 = 9.0f, d2 = 9.0f;
+    const int so = static_cast<int>(salt % 9973U);
+    for (int dy = -2; dy <= 2; ++dy)
+        for (int dx = -2; dx <= 2; ++dx) {
             const int cx = xi + dx, cy = yi + dy;
-            const float px = static_cast<float>(cx) + hash2(cx, cy, cells), py = static_cast<float>(cy) + hash2(cy + 97, cx + 31, cells);
-            const float ddx = px - x, ddy = py - y;
-            best = std::min(best, ddx * ddx + ddy * ddy);
+            const float px = static_cast<float>(cx) + hash2(cx + so, cy, cells), py = static_cast<float>(cy) + hash2(cy + 97 + so, cx + 31, cells);
+            const float d = (px - x) * (px - x) + (py - y) * (py - y);
+            if (d < d1) { d2 = d1; d1 = d; } else if (d < d2) d2 = d;
         }
-    return std::clamp(std::sqrt(best), 0.0f, 1.0f);
+    return {std::sqrt(d1), std::sqrt(d2)};
 }
+
+namespace {
 std::uint8_t u8(float x) { return static_cast<std::uint8_t>(std::clamp(x, 0.0f, 1.0f) * 255.0f + 0.5f); }
 }
 
@@ -74,15 +79,21 @@ ProcTexture synthesizeSurface(ProcSurface kind, std::uint32_t res) {
                 r = 0.18f + 0.22f * h[i]; g = 0.14f + 0.17f * h[i]; b = 0.10f + 0.12f * h[i];
                 rough[i] = 0.78f + 0.2f * (1.0f - h[i]); ao[i] = 0.35f + 0.65f * h[i];
             } else {
-                // rocha: fBm + células de Voronoi (fraturas)
-                const float vor = tileVoronoi(u, v, 12), fbm = tileFbm(u, v, 8, 5);
-                h[i] = std::clamp(fbm * 0.68f + vor * 0.32f, 0.0f, 1.0f);
-                r = 0.26f + 0.24f * h[i]; g = 0.24f + 0.22f * h[i]; b = 0.21f + 0.20f * h[i];
-                rough[i] = 0.72f + 0.24f * (1.0f - h[i]); ao[i] = 0.45f + 0.55f * h[i];
+                // rocha: fBm + fraturas celulares nítidas (Worley F2 − F1 pequeno = fissura) em duas escalas
+                const Worley w1 = tileWorley(u, v, 7, 5), w2 = tileWorley(u, v, 19, 17);
+                const float fbm = tileFbm(u, v, 8, 5);
+                const float crack = std::max(1.0f - std::clamp((w1.f2 - w1.f1) / 0.08f, 0.0f, 1.0f),
+                                             0.5f * (1.0f - std::clamp((w2.f2 - w2.f1) / 0.10f, 0.0f, 1.0f)));
+                const float slab = 1.0f - std::clamp(w1.f1 * 0.6f, 0.0f, 1.0f);   // blocos levemente abaulados
+                h[i] = std::clamp(fbm * 0.55f + slab * 0.35f + 0.1f - crack * 0.4f, 0.0f, 1.0f);
+                const float tone = hash2(static_cast<int>(std::floor(u * 7.0f)), static_cast<int>(std::floor(v * 7.0f)), 7) * 0.08f;
+                r = 0.27f + 0.22f * h[i] + tone; g = 0.25f + 0.20f * h[i] + tone; b = 0.22f + 0.18f * h[i] + tone * 0.8f;
+                rough[i] = 0.72f + 0.24f * (1.0f - h[i]); ao[i] = 0.4f + 0.6f * h[i] * (1.0f - crack * 0.6f);
             }
             t.albedo[i * 4 + 0] = u8(r); t.albedo[i * 4 + 1] = u8(g); t.albedo[i * 4 + 2] = u8(b); t.albedo[i * 4 + 3] = u8(h[i]);
         }
-    const float strength = 4.2f;
+    // relevo do mapa de normais: menor nas superfícies com fissuras/seixos (bordas duras já têm gradiente alto)
+    const float strength = kind == ProcSurface::Bark ? 4.2f : 2.4f;
     for (std::uint32_t y = 0; y < res; ++y)
         for (std::uint32_t x = 0; x < res; ++x) {
             const std::uint32_t xm = (x + res - 1) % res, xp = (x + 1) % res, ym = (y + res - 1) % res, yp = (y + 1) % res;
