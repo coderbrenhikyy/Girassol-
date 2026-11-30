@@ -1,0 +1,112 @@
+// Projeto Girassol — girassol_volumetric_cloud_tornado.mat
+// Nuvens volumétricas por raymarching (passos por perfil): ruído 3D Perlin–Worley com distorção curl, cobertura vinda da
+// meteorologia de mesoescala (bandas espirais e olho dos furacões), espalhamento Henyey–Greenstein duplo (borda prateada),
+// efeito Beer–Powder, iluminação quente por baixo no crepúsculo, relâmpagos internos. Funil do tornado (Burgers–Rott),
+// tubo de condensação da tromba d'água e colar de spray. Desenhado numa caixa ao redor da câmera (faces internas).
+material {
+    name : GirassolVolumetricCloudTornado,
+    shadingModel : unlit,
+    blending : transparent,
+    depthWrite : false,
+    culling : front,
+    parameters : [
+        { type : sampler3d, name : noise3d },
+        { type : sampler2d, name : coverage },
+        { type : float3, name : camAbs },      // x, y absolutos (km) e altitude da câmera (m)
+        { type : float3, name : sunDir },
+        { type : float3, name : sunColor },
+        { type : int, name : steps },
+        { type : float4, name : vortex },      // centro relativo (x, y do solo, z), r_c
+        { type : float4, name : vortexInfo },  // vmax, tipo (1 tornado, 2 tromba), spray, ativo
+        { type : float, name : lightning },
+        { type : float, name : timeSec },
+        { type : float, name : globalCover }
+    ],
+    quality : high
+}
+
+fragment {
+    float hg(float c, float g) { float g2 = g * g; return (1.0 - g2) / (12.566 * pow(max(1e-3, 1.0 + g2 - 2.0 * g * c), 1.5)); }
+
+    float funnel(vec3 p) {
+        if (materialParams.vortexInfo.w < 0.5) return 0.0;
+        vec3 rel = p - materialParams.vortex.xyz;
+        float h = rel.y;
+        if (h < -5.0) return 0.0;
+        float rc = materialParams.vortex.w;
+        bool spout = materialParams.vortexInfo.y > 1.5;
+        float base = 1400.0;
+        float hf = clamp(h / base, 0.0, 1.0);
+        float rf = rc * (spout ? 0.35 + 3.0 * pow(hf, 1.8) : 0.6 + 4.4 * pow(hf, 1.55));   // funil alarga até a nuvem-parede
+        float r = length(rel.xz);
+        float twist = materialParams.timeSec * 3.0 - h * 0.012;
+        float stri = 0.75 + 0.25 * sin(atan(rel.z, rel.x) * 5.0 + twist);
+        float d = smoothstep(rf, rf * 0.55, r) * stri * (h < base ? 1.0 : 0.0);
+        if (spout) {
+            float sh = materialParams.vortexInfo.z;
+            float ring = smoothstep(rc * 3.2, rc * 1.4, r) * smoothstep(rc * 0.6, rc * 1.2, r);
+            d = max(d * 0.55, ring * smoothstep(sh, 0.0, h) * 0.9);   // colar de spray
+        }
+        // nuvem-parede (wall cloud) na base
+        float wall = smoothstep(rc * 40.0, rc * 10.0, r) * smoothstep(base - 250.0, base, h) * smoothstep(base + 300.0, base + 50.0, h);
+        return max(d * 3.0, wall * 1.5);
+    }
+
+    float density(vec3 p, float coverAt) {
+        float alt = p.y + materialParams.camAbs.z;
+        float hBase = 1500.0, hTop = 9000.0;
+        float hn = clamp((alt - hBase) / (hTop - hBase), 0.0, 1.0);
+        float profile = smoothstep(0.0, 0.08, hn) * smoothstep(1.0, 0.55, hn);
+        vec3 q = (p + vec3(materialParams.camAbs.x * 1000.0, 0.0, -materialParams.camAbs.y * 1000.0)) / 9000.0;
+        q.x += materialParams.timeSec * 0.0015;
+        float n = texture(materialParams_noise3d, q).r;
+        float detail = texture(materialParams_noise3d, q * 4.3 + vec3(0.3, 0.1, 0.7)).r;
+        float cov = clamp(max(coverAt, materialParams.globalCover), 0.0, 1.0);
+        float base = clamp((n - (1.0 - cov)) / max(cov, 0.05), 0.0, 1.0);
+        float d = clamp(base - 0.35 * (1.0 - detail) * (1.0 - base), 0.0, 1.0) * profile;
+        return d * 0.035 + funnel(p) * 0.03;
+    }
+
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec3 ro = getWorldCameraPosition();
+        vec3 rd = normalize(getWorldPosition() - ro);
+        float camAlt = materialParams.camAbs.z;
+        // fatia de nuvens 1,5–9 km (absoluto) + funil do tornado até o solo
+        float y0 = 1500.0 - camAlt, y1 = 9000.0 - camAlt;
+        float tA = (y0 - ro.y) / (abs(rd.y) > 1e-4 ? rd.y : 1e-4), tB = (y1 - ro.y) / (abs(rd.y) > 1e-4 ? rd.y : 1e-4);
+        float t0 = max(0.0, min(tA, tB)), t1 = min(max(tA, tB), 60000.0);
+        if (materialParams.vortexInfo.w > 0.5) { t0 = 0.0; t1 = max(t1, min(length(materialParams.vortex.xyz) + 6000.0, 60000.0)); }
+        if (t1 <= t0) { material.baseColor = vec4(0.0); return; }
+        int steps = materialParams.steps;
+        float dt = (t1 - t0) / float(steps);
+        float T = 1.0; vec3 L = vec3(0.0);
+        float cosT = dot(rd, materialParams.sunDir);
+        float phase = mix(hg(cosT, 0.75), hg(cosT, -0.25), 0.3);       // HG duplo: borda prateada + retroespalhamento
+        float jitter = fract(sin(dot(getWorldPosition().xz, vec2(12.9898, 78.233))) * 43758.5453);
+        for (int i = 0; i < 128; i++) {
+            if (i >= steps || T < 0.02) break;
+            float t = t0 + (float(i) + jitter) * dt;
+            vec3 p = ro + rd * t;
+            vec2 cuv = vec2(materialParams.camAbs.x + p.x / 1000.0, materialParams.camAbs.y - p.z / 1000.0) / 1600.0;
+            float cov = texture(materialParams_coverage, cuv).r;
+            float d = density(p, cov);
+            if (d <= 1e-5) continue;
+            // sombra própria: 3 amostras em direção ao sol
+            float ds = 0.0;
+            for (int k = 1; k <= 3; k++) { vec3 ps = p + materialParams.sunDir * (float(k) * 350.0); ds += density(ps, cov); }
+            float beer = exp(-ds * 350.0 * 1.2);
+            float powder = 1.0 - exp(-d * 2.0 * dt);                      // Beer–Powder
+            float alt = p.y + camAlt;
+            vec3 under = mix(vec3(1.0, 0.55, 0.30), vec3(1.0), smoothstep(-0.05, 0.35, materialParams.sunDir.y)) * smoothstep(3000.0, 1500.0, alt) * 0.35;
+            vec3 sun = materialParams.sunColor * (beer * phase * 8.0 * mix(1.0, powder * 2.0, 0.5));
+            vec3 amb = vec3(0.45, 0.52, 0.62) * (0.25 + 0.75 * clamp(materialParams.sunDir.y + 0.2, 0.0, 1.0)) + under;
+            vec3 flash = vec3(0.75, 0.8, 1.0) * materialParams.lightning * 6.0 * smoothstep(5000.0, 2000.0, alt);
+            vec3 Si = (sun + amb + flash) * d;
+            float Ti = exp(-d * dt);
+            L += T * (Si - Si * Ti) / max(d, 1e-5);
+            T *= Ti;
+        }
+        material.baseColor = vec4(L, 1.0 - T);   // pré-multiplicado
+    }
+}

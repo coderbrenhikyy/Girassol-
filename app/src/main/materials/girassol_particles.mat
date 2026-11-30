@@ -1,0 +1,64 @@
+// Projeto Girassol — girassol_particles.mat
+// Detritos (folhas, galhos, lama) em órbita 3D nos tornados e colar de spray marinho das trombas d'água.
+// Cada partícula é uma instância (getInstanceIndex): órbita com ω = v_θ(r)/r do vórtice de Burgers–Rott, sucção radial
+// e corrente ascendente que reciclam a partícula pela altura. Cards voltados para a câmera.
+material {
+    name : GirassolParticles,
+    shadingModel : unlit,
+    blending : transparent,
+    doubleSided : true,
+    instanced : true,
+    depthWrite : false,
+    requires : [ uv0 ],
+    parameters : [
+        { type : float4, name : vortex },      // centro relativo à câmera (x, y do solo, z), raio de núcleo r_c
+        { type : float4, name : info },        // vmax, tipo (1 tornado, 2 tromba), altura do spray, altura máxima
+        { type : float, name : timeSec },
+        { type : float3, name : light }
+    ],
+    variables : [ tint ],
+    quality : default
+}
+
+vertex {
+    float h1(float n) { return fract(sin(n * 12.9898) * 43758.5453); }
+    void materialVertex(inout MaterialVertexInputs material) {
+        int id = getInstanceIndex();
+        float fid = float(id);
+        float rc = max(materialParams.vortex.w, 1.0);
+        float vmax = materialParams.info.x;
+        bool spray = materialParams.info.y > 1.5 && h1(fid * 0.91) < 0.55;
+        float hMax = spray ? max(materialParams.info.z, 5.0) : materialParams.info.w;
+        // raio da órbita: núcleo/anel externo (spray) ou 0,3–3 r_c (detritos)
+        float r = spray ? rc * (1.2 + 1.8 * h1(fid * 1.7)) : rc * (0.3 + 2.7 * h1(fid * 2.3));
+        float circ = vmax * 6.2831853 * rc / 0.638167;
+        float vt = circ / (6.2831853 * r) * (1.0 - exp(-(r * r) / (rc * rc)));
+        float omega = vt / r;
+        float t = materialParams.timeSec;
+        float cycle = hMax / max(0.02 * vmax, 1.0);                 // tempo de subida (corrente ascendente)
+        float phase = fract(t / cycle + h1(fid * 3.1));
+        float z = hMax * pow(phase, spray ? 0.6 : 1.0);
+        float ang = h1(fid * 4.7) * 6.2831853 + omega * t;
+        float rr = r * (1.0 - 0.35 * phase * (spray ? 0.0 : 1.0));  // sucção radial
+        vec3 c = materialParams.vortex.xyz + vec3(cos(ang) * rr, z, sin(ang) * rr);
+        // billboard: base da câmera a partir da matriz de visão
+        vec3 right = vec3(getViewFromWorldMatrix()[0][0], getViewFromWorldMatrix()[1][0], getViewFromWorldMatrix()[2][0]);
+        vec3 up = vec3(getViewFromWorldMatrix()[0][1], getViewFromWorldMatrix()[1][1], getViewFromWorldMatrix()[2][1]);
+        float size = spray ? 1.4 + 2.5 * h1(fid * 5.3) : 0.15 + 0.6 * h1(fid * 6.1);
+        vec2 uv = mesh_uv0 - 0.5;
+        material.worldPosition = vec4(c + (right * uv.x + up * uv.y) * size, 1.0);
+        float kind = h1(fid * 7.9);
+        material.tint = spray ? vec4(0.92, 0.95, 1.0, 0.35 * (1.0 - phase))
+                              : (kind < 0.45 ? vec4(0.16, 0.30, 0.08, 0.95) : kind < 0.75 ? vec4(0.30, 0.22, 0.14, 0.95) : vec4(0.22, 0.17, 0.12, 0.85));
+    }
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec2 uv = getUV0() - 0.5;
+        float a = variable_tint.a * smoothstep(0.5, 0.3, length(uv));
+        vec3 lit = variable_tint.rgb * (0.35 + 0.65 * materialParams.light);
+        material.baseColor = vec4(lit * a, a);   // alfa pré-multiplicado
+    }
+}

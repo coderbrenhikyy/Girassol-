@@ -1,0 +1,144 @@
+// Projeto Girassol — girassol_ultra_pbr_pom.mat
+// Terreno continental e casca das árvores: Parallax Occlusion Mapping (passos por perfil de hardware), micro-normal,
+// cavidade/oclusão, biomas (grama, solo, areia, rocha estratificada, basalto, neve), musgo, desbotamento por UV,
+// desgaste e solo molhado. Coordenadas de textura = mundo módulo 512 m (sem perda de precisão a 1.450 km).
+//   mode 0 = terreno (UV0 = x,y mod 512; COLOR = bioma/10, musgo, UV, desgaste; CUSTOM0 = elevação, declive/90, umidade)
+//   mode 1 = casca de árvore instanciada (UV0 cilíndrico; COLOR = cor da casca + balanço no alfa)
+material {
+    name : GirassolUltraPbrPom,
+    shadingModel : lit,
+    instanced : true,
+    requires : [ uv0, color, custom0, tangents ],
+    parameters : [
+        { type : sampler2d, name : rockAlbedo },
+        { type : sampler2d, name : rockDetail },
+        { type : sampler2d, name : barkAlbedo },
+        { type : sampler2d, name : barkDetail },
+        { type : sampler2d, name : instData, precision : high, format : float },
+        { type : int,   name : pomSteps },
+        { type : float, name : mode },
+        { type : float, name : snowLine },
+        { type : float, name : wetness },
+        { type : float, name : timeSec },
+        { type : float3, name : wind },
+        { type : float4, name : vortex },
+        { type : float, name : vortexStrength }
+    ],
+    variables : [ custom ],
+    quality : high
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        vec4 p = getPosition();
+        material.custom = mesh_custom0;
+        if (materialParams.mode > 0.5) {
+            // instância: 2 texels por árvore — (x, y, z, escala) e (cos θ, sin θ, rigidez, matiz)
+            int id = getInstanceIndex();
+            vec4 a = texelFetch(materialParams_instData, ivec2((id * 2) % 1024, (id * 2) / 1024), 0);
+            vec4 b = texelFetch(materialParams_instData, ivec2((id * 2 + 1) % 1024, (id * 2 + 1) / 1024), 0);
+            vec3 q = p.xyz * a.w;
+            q = vec3(b.x * q.x - b.y * q.z, q.y, b.y * q.x + b.x * q.z);
+            // flexão de Euler–Bernoulli aproximada: deslocamento ∝ (altura)² na direção do vento
+            float sway = mesh_color.a;
+            vec3 w = materialParams.wind * b.z;
+            q.xz += w.xz * sway * sway * (1.0 + 0.15 * sin(materialParams.timeSec * 1.7 + a.x * 0.37));
+            // vórtice (tornado): torção em torno do eixo
+            vec3 rel = a.xyz + q - materialParams.vortex.xyz;
+            float r = length(rel.xz);
+            float k = materialParams.vortexStrength * sway * exp(-r / max(materialParams.vortex.w * 4.0, 1.0));
+            q.xz += vec2(-rel.z, rel.x) / max(r, 0.5) * k;
+            p.xyz = a.xyz + q;
+            material.worldPosition = getWorldFromModelMatrix() * p;
+            vec3 n = material.worldNormal;
+            material.worldNormal = vec3(b.x * n.x - b.y * n.z, n.y, b.y * n.x + b.x * n.z);
+        }
+    }
+}
+
+fragment {
+    float hash12(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+    float vnoise(vec2 p) { vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), u.x), mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x), u.y); }
+
+    // POM: marcha no campo de altura (alfa do albedo) ao longo da vista em espaço tangente
+    vec2 parallax(sampler2D hmap, vec2 uv, vec3 vT, int steps, float scale) {
+        float layer = 1.0 / float(steps);
+        vec2 dUv = -vT.xy / max(vT.z, 0.25) * scale * layer;
+        float depth = 0.0;
+        float h = 1.0 - texture(hmap, uv).a;
+        for (int i = 0; i < 64; i++) {
+            if (i >= steps || depth >= h) break;
+            uv += dUv; depth += layer; h = 1.0 - texture(hmap, uv).a;
+        }
+        // refinamento linear entre as duas últimas camadas
+        vec2 prev = uv - dUv;
+        float after = h - depth, before = (1.0 - texture(hmap, prev).a) - depth + layer;
+        float w = after / (after - before + 1e-5);
+        return mix(uv, prev, clamp(w, 0.0, 1.0));
+    }
+
+    void material(inout MaterialInputs material) {
+        vec4 c = getColor();
+        vec2 uv = getUV0();
+        vec3 v = getWorldViewVector();
+        mat3 tbn = getWorldTangentFrame();
+        vec3 vT = normalize(vec3(dot(v, tbn[0]), dot(v, tbn[1]), dot(v, tbn[2])));
+        float dist = length(getWorldPosition() - getWorldCameraPosition());
+        int steps = int(float(materialParams.pomSteps) * clamp(1.0 - dist / 60.0, 0.0, 1.0));
+        bool bark = materialParams.mode > 0.5;
+        vec4 a, d;
+        vec2 tuv;
+        if (bark) {
+            tuv = uv * vec2(1.0, 1.0);
+            if (steps > 0) tuv = parallax(materialParams_barkAlbedo, tuv, vT, steps, 0.035);
+            a = texture(materialParams_barkAlbedo, tuv); d = texture(materialParams_barkDetail, tuv);
+        } else {
+            tuv = uv * 1.0;   // 1 repetição por metro (512 por bloco de 512 m: emenda perfeita)
+            if (steps > 0) tuv = parallax(materialParams_rockAlbedo, tuv, vT, steps, 0.05);
+            a = texture(materialParams_rockAlbedo, tuv); d = texture(materialParams_rockDetail, tuv);
+            vec4 far = texture(materialParams_rockAlbedo, uv * 0.0625);   // 16 m: quebra a repetição de longe
+            a.rgb = mix(a.rgb, far.rgb, clamp(dist / 400.0, 0.0, 0.6));
+        }
+        float microFade = clamp(1.0 - dist / 250.0, 0.0, 1.0);
+        vec2 nxy = (d.rg - 0.5) * 2.0 * microFade;
+        material.normal = normalize(vec3(nxy, 1.0));
+        prepareMaterial(material);
+
+        vec3 col; float rough = d.a; float ao = d.b;
+        if (bark) {
+            col = c.rgb * (0.55 + 0.9 * a.r);
+        } else {
+            int biome = int(c.r * 10.0 + 0.5);
+            vec4 cu = variable_custom;
+            float elev = cu.x, slope = cu.y * 90.0, wet = max(cu.z, materialParams.wetness);
+            float moss = c.g, uvb = c.b, wear = c.a;
+            float n = vnoise(uv * 0.05) * 0.6 + vnoise(uv * 0.4) * 0.4;
+            vec3 grass = mix(vec3(0.10, 0.20, 0.05), vec3(0.24, 0.30, 0.09), n);
+            vec3 soil = vec3(0.30, 0.23, 0.16) * (0.75 + 0.5 * a.r);
+            vec3 sand = vec3(0.70, 0.62, 0.47) * (0.85 + 0.3 * a.r);
+            vec3 rock = a.rgb * 1.2;
+            // estratificação geológica nos paredões (faixas pela elevação)
+            float strata = 0.85 + 0.15 * sin(elev * 0.11 + vnoise(uv * 0.02) * 6.0);
+            vec3 basalt = vec3(0.11, 0.10, 0.10) * (0.8 + 0.6 * a.r);
+            if (biome == 4) col = sand;                                  // praia
+            else if (biome == 8) col = mix(basalt, soil * 0.6, 0.25);    // vulcânico
+            else if (biome == 7) col = mix(grass * 0.8, rock * strata, smoothstep(1700.0, 2300.0, elev));
+            else col = mix(grass, soil, 0.35 * (1.0 - n));
+            float rockMask = smoothstep(32.0, 42.0, slope);              // paredões e tálus acima de ~38°
+            col = mix(col, rock * strata, rockMask);
+            col = mix(col, soil * 0.8, wear * 0.8);                      // trilhas e cicatrizes
+            col = mix(col, vec3(0.08, 0.16, 0.05), moss * (1.0 - rockMask * 0.5));
+            col = mix(col, vec3(dot(col, vec3(0.333)) * 1.15), uvb * 0.35);   // fotodegradação
+            float snow = smoothstep(materialParams.snowLine - 120.0, materialParams.snowLine + 120.0, elev + n * 150.0) * (1.0 - smoothstep(40.0, 55.0, slope));
+            col = mix(col, vec3(0.92, 0.94, 0.98), snow);
+            col *= mix(1.0, 0.6, wet * (1.0 - snow));
+            rough = mix(rough, 0.35, wet * (1.0 - snow));
+            rough = mix(rough, 0.55, snow);
+        }
+        material.baseColor = vec4(col, 1.0);
+        material.roughness = clamp(rough, 0.05, 1.0);
+        material.ambientOcclusion = ao;
+        material.metallic = 0.0;
+    }
+}

@@ -1,0 +1,47 @@
+// Projeto Girassol — girassol_dehancer.mat
+// Pós-processamento de película (segundo passo, quad de tela cheia sobre a imagem já tonemapeada em ACES):
+// halation vermelho-alaranjado nos realces solares, pretos profundos OLED (#000000), grão fino Kodak 35/70 mm e vinheta.
+material {
+    name : GirassolDehancer,
+    shadingModel : unlit,
+    vertexDomain : device,
+    depthWrite : false,
+    depthCulling : false,
+    requires : [ uv0 ],
+    parameters : [
+        { type : sampler2d, name : sceneColor },
+        { type : float2, name : texel },
+        { type : float, name : timeSec },
+        { type : float, name : grain },
+        { type : float, name : halation }
+    ],
+    quality : default
+}
+
+fragment {
+    float hash12(vec2 p) { vec3 p3 = fract(vec3(p.xyx) * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec2 uv = getUV0();
+        vec3 c = texture(materialParams_sceneColor, uv).rgb;
+        // halation: brilho das altas luzes espalhado na base do filme (vermelho-alaranjado)
+        vec3 glow = vec3(0.0);
+        for (int i = 0; i < 8; i++) {
+            float a = float(i) * 0.785398;
+            vec2 o = vec2(cos(a), sin(a)) * materialParams.texel * 9.0;
+            vec3 s = texture(materialParams_sceneColor, uv + o).rgb;
+            glow += max(s - 0.72, 0.0);
+        }
+        c += glow / 8.0 * vec3(1.0, 0.36, 0.12) * materialParams.halation;
+        // pretos profundos: "toe" que leva sombras a #000000 sem esmagar os médios
+        c = max(c - 0.012, 0.0) * 1.012;
+        c = c * c * (3.0 - 2.0 * c) * 0.35 + c * 0.65;
+        // grão de película: mais nos médios
+        float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        float n = hash12(uv / materialParams.texel + fract(materialParams.timeSec) * 917.0) - 0.5;
+        c += n * materialParams.grain * 0.06 * (4.0 * l * (1.0 - l) + 0.1);
+        vec2 d = uv - 0.5;
+        c *= 1.0 - 0.32 * dot(d, d);
+        material.baseColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+    }
+}

@@ -9,7 +9,41 @@
 #include <string>
 #include <vector>
 
+namespace girassol::japan { class JapanWorld; }
+namespace girassol::meso { class MesoscaleWeather; }
+namespace girassol::phys { class LocalPhysics; }
+
 namespace girassol::gfx {
+
+/// Perfil de hardware do mundo continental (detectado por RAM + GPU via JNI).
+struct ContinentalTier {
+    const char* name = "8 GB";
+    int maxLodLevel = 14;          // 13 = 2 m, 14 = 1 m, 15 = 0,5 m entre vértices
+    int meshStride = 1;            // 1 = 64×64 por nó; 2 = 32×32
+    double lodRange = 1.6;         // fator de distância do CDLOD
+    int instanceBudget = 260000;   // folhas + lâminas de grama instanciadas
+    int volumetricSteps = 56;      // passos do raymarching de nuvens
+    int pomSteps = 16;             // passos do Parallax Occlusion Mapping
+    int shadowMapSize = 2048;
+    int shadowCascades = 3;
+    bool ssr = true, gtao = true, contactShadows = false;
+    float dynResMin = 0.80f, dynResMax = 1.0f;
+    float treeNear = 140.0f, treeFar = 700.0f, grassRadius = 140.0f;
+    int bladesPerPatch = 260;
+};
+/// 4 GB (Adreno 619 / Moto G62), 8 GB (Exynos/Mali), 12 GB+ (Dimensity/Immortalis).
+[[nodiscard]] ContinentalTier continentalTierForRam(double ramGb, bool thermalThrottled = false);
+
+/// Câmera e fontes de dados do mundo continental (a câmera fica em double; o Filament só vê coordenadas relativas).
+struct ContinentalView {
+    const japan::JapanWorld* world = nullptr;
+    const meso::MesoscaleWeather* weather = nullptr;
+    const phys::LocalPhysics* local = nullptr;
+    double camX = 0, camY = 0, camZ = 0;   // metros (x leste, y norte, z altitude)
+    double yaw = 0, pitch = 0;             // rad (yaw 0 = norte, positivo para leste)
+    double timeSec = 0;                    // tempo de animação (ondas, vento)
+    ContinentalTier tier;
+};
 
 enum class SocVendor : std::uint8_t { Desconhecido = 0, Snapdragon, Exynos, MediaTek, Tensor, Unisoc, Kirin };
 enum class GpuFamily : std::uint8_t { Desconhecida = 0, Adreno, Mali, Immortalis, Xclipse, PowerVR };
@@ -99,7 +133,11 @@ struct FrameData {
     float dayOfYear = 15.0f;
     float latitudeDeg = -22.9f;
     float snowLine = 1e9f;             // elevação [m] acima da qual o terreno recebe neve (1e9 = nunca)
+    const ContinentalView* continental = nullptr;   // se presente, renderiza o mundo continental (Japão)
 };
+
+/// Estatísticas do último quadro continental (testes e painel Gráficos).
+struct ContinentalStats { int nodes = 0, nodesPending = 0, waterNodes = 0; long long triangles = 0; long long leaves = 0; long long grassBlades = 0; int trees = 0; int debris = 0; double nearestWaterDepth = -1; };
 
 /// Modelo de céu procedural (RGB linear relativo: 1.0 ≈ céu azul claro de meio-dia) — compartilhado por Filament
 /// (skybox/IBL), testes e ferramentas. Sem dependências além da libm.
@@ -137,6 +175,7 @@ public:
     virtual void resize(int width, int height) { (void)width; (void)height; }
     /// Ferramenta de teste: renderiza `f` e devolve a imagem RGBA8 (linha 0 = topo). false se não suportado (Null/NOOP).
     virtual bool capture(const FrameData& f, std::vector<std::uint8_t>& rgba, int& width, int& height) { (void)f; (void)rgba; (void)width; (void)height; return false; }
+    [[nodiscard]] virtual ContinentalStats continentalStats() const { return {}; }
 };
 /// Filament se compilado com GIRASSOL_WITH_FILAMENT; caso contrário um backend nulo que só valida dados.
 [[nodiscard]] std::unique_ptr<IRenderBackend> createRenderBackend();
