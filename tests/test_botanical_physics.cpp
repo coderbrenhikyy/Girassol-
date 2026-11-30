@@ -4,6 +4,7 @@
 #include "test_util.hpp"
 
 #include <cmath>
+#include <map>
 #include <cstdio>
 
 using namespace girassol;
@@ -95,4 +96,77 @@ TEST(fisica_local_erosao_desgaste_uv_musgo_e_janela_deslizante) {
     L.recenter(c.x + 500.0, c.y);
     CHECK(L.contains(c.x + 500.0, c.y));
     CHECK_NEAR(L.deltaAt(c.x, c.y), before, 0.02);
+}
+
+TEST(fisica_local_erosao_por_gotas_cava_ravinas_e_conserva_massa) {
+    // encosta alpina: as gotas descem, cavam ravinas e depositam no pé da encosta (leques aluviais)
+    const japan::D3 a = JW().regionAnchor(japan::Biome::Alpine);
+    phys::LocalPhysics L(JW(), a.x, a.y, true);
+    const double soil0 = L.soilVolume();
+    const phys::DropletStats s = L.dropletErosion(30000, 17);
+    double maxCut = 0, maxFill = 0, hCut = 0, hFill = 0, wc = 0, wf = 0;
+    for (int j = 4; j < phys::kN - 4; ++j) for (int i = 4; i < phys::kN - 4; ++i) {
+        const double x = L.originX() + (i + 0.5) * phys::kDx, y = L.originY() + (j + 0.5) * phys::kDx;
+        const double dz = L.deltaAt(x, y), h = L.heightAt(x, y) - dz;
+        maxCut = std::max(maxCut, -dz); maxFill = std::max(maxFill, dz);
+        if (dz < -0.05) { hCut += h * -dz; wc += -dz; }
+        if (dz > 0.05) { hFill += h * dz; wf += dz; }
+    }
+    std::printf("    gotas: %d · erodido %.0f m³ · depositado %.0f m³ · ravina %.2f m · leque %.2f m · cota média corte %.0f m / depósito %.0f m · Δsolo %.1e\n",
+                s.droplets, s.eroded, s.deposited, maxCut, maxFill, hCut / std::max(wc, 1e-9), hFill / std::max(wf, 1e-9),
+                (L.soilVolume() - soil0) / std::fabs(soil0));
+    CHECK(s.droplets == 30000);
+    CHECK(s.eroded > 1000.0);
+    CHECK_NEAR(s.deposited, s.eroded, 1e-6 * s.eroded);
+    CHECK(std::fabs(L.soilVolume() - soil0) / std::fabs(soil0) < 1e-9);   // massa conservada (borda fechada)
+    CHECK(maxCut > 0.25);                                                 // ravinas visíveis
+    CHECK(maxFill > 0.1);
+    CHECK(hFill / wf < hCut / wc);                                        // deposita mais baixo do que erode
+    // determinismo
+    phys::LocalPhysics L2(JW(), a.x, a.y, true);
+    const phys::DropletStats s2 = L2.dropletErosion(30000, 17);
+    CHECK(s2.eroded == s.eroded);
+}
+
+TEST(rochas_facetadas_por_fratura_malha_fechada_e_nao_elipsoidal) {
+    for (std::uint32_t seed : {1u, 2u, 3u, 9u}) {
+        const bot::RockModel r = bot::generateBoulder(seed, 2, 7);
+        CHECK(r.indices.size() == 320u * 3u);
+        CHECK(r.cutNormals.size() == 7u);
+        // malha fechada: soldando por posição, cada aresta é compartilhada por exatamente 2 triângulos
+        std::vector<bot::V3> uniq; std::vector<std::uint32_t> remap(r.vertices.size());
+        for (std::size_t i = 0; i < r.vertices.size(); ++i) {
+            const bot::V3& p = r.vertices[i].pos; std::size_t k = 0;
+            for (; k < uniq.size(); ++k) if (std::fabs(uniq[k].x - p.x) + std::fabs(uniq[k].y - p.y) + std::fabs(uniq[k].z - p.z) < 1e-6f) break;
+            if (k == uniq.size()) uniq.push_back(p);
+            remap[i] = static_cast<std::uint32_t>(k);
+        }
+        std::map<std::pair<std::uint32_t, std::uint32_t>, int> edges;
+        for (std::size_t t = 0; t < r.indices.size(); t += 3) for (int e = 0; e < 3; ++e) {
+            std::uint32_t a = remap[r.indices[t + e]], b = remap[r.indices[t + (e + 1) % 3]];
+            if (a > b) std::swap(a, b);
+            ++edges[{a, b}];
+        }
+        bool closed = true; for (const auto& e : edges) closed = closed && e.second == 2;
+        CHECK(closed);
+        // facetas planas: triângulos com a mesma normal formam faces grandes (fraturas); um elipsoide não tem nenhuma
+        int planar = 0;
+        for (std::size_t t = 0; t < r.vertices.size(); t += 3) {
+            const bot::V3 n = r.vertices[t].normal;
+            int same = 0;
+            for (std::size_t u = 0; u < r.vertices.size(); u += 3) {
+                const bot::V3 m = r.vertices[u].normal;
+                if (n.x * m.x + n.y * m.y + n.z * m.z > 0.9999f) ++same;
+            }
+            if (same >= 6) ++planar;
+        }
+        // base plana (enterrada) e eixos de Zingg (c < b < a)
+        float minY = 1e9f, maxY = -1e9f, maxX = 0, maxZ = 0;
+        for (const auto& v : r.vertices) { minY = std::min(minY, v.pos.y); maxY = std::max(maxY, v.pos.y); maxX = std::max(maxX, std::fabs(v.pos.x)); maxZ = std::max(maxZ, std::fabs(v.pos.z)); }
+        if (seed == 1u) std::printf("    rocha: %zu triângulos, %d em facetas planas, altura %.2f, eixos %.2f/%.2f, raio %.2f\n",
+                                    r.indices.size() / 3, planar, maxY - minY, maxX, maxZ, r.radius);
+        CHECK(planar >= 40);
+        CHECK(maxY - minY < 2.0f * maxX);
+        CHECK(r.radius <= 1.2f);
+    }
 }

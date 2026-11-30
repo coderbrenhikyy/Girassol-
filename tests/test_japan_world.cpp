@@ -64,6 +64,16 @@ TEST(japan_pico_3776_m_encostas_escarpadas_e_lagos) {
         CHECK(W().elevation(L.x, L.y) < L.surface - 1.0);                 // há água sobre o fundo
         CHECK(W().elevation(L.x + L.radius * 1.29, L.y) > L.surface);      // a borda contém a água
         CHECK(std::isfinite(W().waterSurface(L.x, L.y)));
+        // margem natural: logo depois da linha d'água há praia baixa e nenhum paredão (declive < 20° até 250 m)
+        double worst = 0;
+        for (int k = 0; k < 36; ++k) {
+            const double ang = 6.283185307 * k / 36.0;
+            const double xs = L.x + std::cos(ang) * (L.radius + 15.0), ys = L.y + std::sin(ang) * (L.radius + 15.0);
+            CHECK(W().elevation(xs, ys) - L.surface < 2.0);
+            CHECK(W().elevation(xs, ys) > L.surface);
+            for (double d = 5.0; d < 250.0; d += 10.0) worst = std::max(worst, W().slopeDeg(L.x + std::cos(ang) * (L.radius + d), L.y + std::sin(ang) * (L.radius + d), 4.0));
+        }
+        CHECK(worst < 20.0);
     }
 }
 

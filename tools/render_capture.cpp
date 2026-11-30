@@ -30,7 +30,13 @@ static int continental(const std::string& mat, const std::string& prefix) {
     (void)e.graphicsPlanJson(0, false, "mt", "Dimensity 9300", 60);
     e.setTimeScale(3600.0);
     auto toHour = [&](int h) { for (int g = 0; g < 48; ++g) { if (e.snapshotJson(1, 1).find("\"hora\":" + std::to_string(h) + ",") != std::string::npos) break; e.catchUp(1.0, 1); } };
+    if (const char* at = std::getenv("GIRASSOL_ANIM_T")) e.setContinentalAnimTime(std::atof(at));   // depuração: relógio fixo
+    const char* only = std::getenv("GIRASSOL_SCENE");   // depuração: renderiza só as cenas cujo nome contém este texto
     auto shoot = [&](const std::string& name) {
+        if (only) {   // lista separada por vírgulas de nomes exatos
+            const std::string list = std::string(",") + only + ",";
+            if (list.find("," + name + ",") == std::string::npos) return true;
+        }
         gfx::ContinentalStats st;
         for (int f = 0; f < 40; ++f) {   // com GIRASSOL_GFX_SYNC=1 cada quadro carrega todos os nós pendentes
             (void)e.renderGraphicsFrame();
@@ -43,12 +49,12 @@ static int continental(const std::string& mat, const std::string& prefix) {
         const std::string out = prefix + "_" + name + ".ppm";
         writePpm(out, rgba, w, h);
         if (FILE* js = std::fopen((prefix + "_" + name + ".json").c_str(), "w")) {
-            std::fprintf(js, "{\"nodes\":%d,\"pending\":%d,\"waterNodes\":%d,\"triangles\":%lld,\"trees\":%d,\"leafCards\":%lld,\"leaves\":%lld,\"grass\":%lld,\"debris\":%d}\n",
-                         st.nodes, st.nodesPending, st.waterNodes, st.triangles, st.trees, st.leafCards, st.leaves, st.grassBlades, st.debris);
+            std::fprintf(js, "{\"nodes\":%d,\"pending\":%d,\"waterNodes\":%d,\"triangles\":%lld,\"trees\":%d,\"leafCards\":%lld,\"leaves\":%lld,\"grass\":%lld,\"debris\":%d,\"rocks\":%d,\"lightning\":%.4f,\"cg\":%d}\n",
+                         st.nodes, st.nodesPending, st.waterNodes, st.triangles, st.trees, st.leafCards, st.leaves, st.grassBlades, st.debris, st.rocks, st.lightning, st.lightningCloudToGround ? 1 : 0);
             std::fclose(js);
         }
-        std::printf("%-14s nós %d (pend %d, água %d) tri %lld árvores %d raminhos %lld (folhas %lld) grama %lld detritos %d → %s\n", name.c_str(), st.nodes, st.nodesPending,
-                    st.waterNodes, st.triangles, st.trees, st.leafCards, st.leaves, st.grassBlades, st.debris, out.c_str());
+        std::printf("%-14s nós %d (pend %d, água %d) tri %lld árvores %d raminhos %lld (folhas %lld) grama %lld detritos %d rochas %d raio %.2f%s → %s\n", name.c_str(), st.nodes, st.nodesPending,
+                    st.waterNodes, st.triangles, st.trees, st.leafCards, st.leaves, st.grassBlades, st.debris, st.rocks, st.lightning, st.lightningCloudToGround ? " (nuvem-solo)" : "", out.c_str());
         return true;
     };
     std::printf("%s\n", e.continentalJson().substr(0, 220).c_str());
@@ -59,6 +65,7 @@ static int continental(const std::string& mat, const std::string& prefix) {
     if (!shoot("baia")) return 4;
     toHour(17); e.continentalGoto(5); if (!shoot("lago")) return 4;
     toHour(12); e.continentalGoto(4); if (!shoot("fuji")) return 4;
+    toHour(11); e.continentalGoto(0); if (!shoot("cordilheira")) return 4;   // paredões triplanares, tálus com matacões
     if (std::getenv("GIRASSOL_ONLY_FUJI")) {
         const std::string jf = e.continentalJson();
         const double fx = std::stod(jf.substr(jf.find("\"x\":") + 4)) - 34000.0, fy = std::stod(jf.substr(jf.find("\"y\":") + 4)) + 30000.0;   // pico
@@ -83,6 +90,20 @@ static int continental(const std::string& mat, const std::string& prefix) {
         t.vortex = meso::BurgersRott::fromVmax(70.0, 140.0, 0.012); m->inject(t);
         e.setContinentalCamera(x - 600.0, y - 700.0, std::max(0.0, std::stod(js.substr(js.find("\"solo\":") + 7))) + 25.0, std::atan2(1700.0, 1600.0), 0.16);
         if (!shoot("tornado")) return 4;
+        {   // relâmpago nuvem-solo: procura no processo de Poisson um instante com descarga de retorno à frente da câmera
+            const double cx = x - 600.0, cy = y - 700.0, yaw = std::atan2(1700.0, 1600.0);
+            double best = -1;
+            for (double ts = 0.0; ts < 1200.0 && best < 0; ts += 0.004) {
+                const meso::LightningFlash f = meso::lightningAt(m->active(), ts, cx, cy, e.continentalWorld()->seed());
+                if (!f.cloudToGround || f.stroke != 0 || f.intensity < 0.3) continue;
+                const double ang = std::atan2(f.x - cx, f.y - cy) - yaw, dist = std::hypot(f.x - cx, f.y - cy);
+                if (std::fabs(std::remainder(ang, 6.283185307179586)) < 0.35 && dist > 2500.0 && dist < 9000.0) best = ts;
+            }
+            if (best < 0) { std::fprintf(stderr, "nenhuma descarga nuvem-solo à frente em 20 min\n"); return 4; }
+            e.setContinentalAnimTime(best + 0.004);
+            if (!shoot("relampago")) return 4;
+            e.setContinentalAnimTime(-1);
+        }
         // tromba d'água na baía
         e.continentalGoto(2);
         const std::string jb = e.continentalJson();

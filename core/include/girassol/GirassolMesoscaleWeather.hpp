@@ -139,4 +139,24 @@ private:
     MonthStats stats_;
 };
 
+// ───────────────────────── Relâmpagos ─────────────────────────
+// Processo de Poisson por tempestade ativa, com taxa de Price & Rind (1992): continental F = 3,44·10⁻⁵ H^4,9 e
+// marinha F = 6,4·10⁻⁴ H^1,73 flashes/min (H = topo da nuvem em km). Cada flash tem 1–4 descargas de retorno
+// separadas por 40–80 ms com decaimento ≈ 35 ms; posição no flanco do mesociclone (supercélula) ou na parede do olho e
+// nas bandas (furacão). Sem estado: o resultado é função pura de (eventos, tempo, câmera, semente), igual em todo quadro.
+struct LightningFlash {
+    double intensity = 0;          // brilho relativo visto da câmera (1 ≈ descarga de retorno a ~5 km)
+    double x = 0, y = 0;           // posição do canal [m]
+    bool cloudToGround = false;
+    int stroke = 0;                // índice da descarga de retorno (0 = primeira)
+    std::uint32_t eventId = 0;
+    double ratePerMin = 0;         // taxa somada das tempestades visíveis
+};
+/// Topo típico da nuvem [km] para o tipo de evento (supercélula ~15 km, cumulus congestus da tromba ~7 km, CB do furacão ~15 km).
+[[nodiscard]] double stormCloudTopKm(const SevereEvent& e) noexcept;
+/// Taxa de flashes [1/min] da tempestade (furacões: fórmula marinha × número de células convectivas da parede/bandas).
+[[nodiscard]] double stormLightningRate(const SevereEvent& e) noexcept;
+/// Flash mais brilhante visível em `timeSec` (segundos de tempo de tela). Tempestades a mais de 120 km são ignoradas.
+[[nodiscard]] LightningFlash lightningAt(const std::vector<SevereEvent>& active, double timeSec, double camX, double camY, std::uint64_t seed = 0) noexcept;
+
 } // namespace girassol::meso

@@ -17,6 +17,7 @@ data class ContinentalState(
     val xKm: Double, val yKm: Double, val altM: Double, val soloM: Double, val bioma: String, val areaKm2: Double,
     val t2: Double, val cape: Double, val srh: Double, val chuva: Double, val nuvens: Double, val perfil: String,
     val nos: Int, val pendentes: Int, val triangulos: Long, val arvores: Int, val folhas: Long, val grama: Long, val detritos: Int,
+    val rochas: Int, val raiosPorMin: Double,
     val dia: Int, val ativos: List<EventoSevero>, val historico: List<EventoSevero>,
     val tornados: Int, val trombas: Int, val furacoes: Int, val landfalls: Int,
 ) {
@@ -39,6 +40,7 @@ data class ContinentalState(
                 o.optString("bioma"), o.optDouble("areaKm2", 0.0), o.optDouble("t2", 0.0), o.optDouble("cape", 0.0), o.optDouble("srh", 0.0),
                 o.optDouble("chuva", 0.0), o.optDouble("nuvens", 0.0), o.optString("perfil"),
                 r.optInt("nos"), r.optInt("pendentes"), r.optLong("triangulos"), r.optInt("arvores"), r.optLong("folhas"), r.optLong("grama"), r.optInt("detritos"),
+                r.optInt("rochas"), o.optDouble("raiosPorMin", 0.0),
                 c.optInt("dia"), list(c.optJSONArray("ativos")), list(c.optJSONArray("historico")),
                 n.optInt("tornados"), n.optInt("trombas"), n.optInt("furacoes"), n.optInt("landfalls"),
             )

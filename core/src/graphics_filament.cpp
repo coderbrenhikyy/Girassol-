@@ -184,6 +184,9 @@ public:
 
     void applyPlan(const GraphicsPlan& p) override {
         plan_ = p;
+        // o governador adaptativo pode trocar o plano no meio do mundo continental: as opções da View abaixo são as da
+        // ilha (AO de 0,35 m, resolução dinâmica, sombras) — o perfil continental é reaplicado no próximo quadro dele
+        contTier_ = nullptr;
         vegetationDirty_ = true;
         wildlifeDirty_ = true;
         environmentDirty_ = true;
@@ -348,6 +351,12 @@ public:
             view_->setFogOptions(fog);
         }
         cont_->update(v, *camera_, sun, f.cloudCover, f.precipitation);
+        // relâmpago: o céu inteiro clareia (IBL) além da luz direcional do clarão
+        {   // de dia o reforço do céu é pequeno (o céu já é claro); à noite o clarão ilumina a paisagem inteira
+            const float dark = 1.0f - 0.85f * std::clamp((sun.elevation + 0.05f) / 0.3f, 0.0f, 1.0f);
+            if (ibl_) ibl_->setIntensity(30000.0f * (1.0f + 2.5f * dark * static_cast<float>(std::min(cont_->stats().lightning, 2.0))));
+        }
+        if (dbg() & 8) std::fprintf(stderr, "[gfx-cont] escala %.3f hora %.2f sol elev %.3f lux %.0f nuvem %.2f chuva %.1f raio %.3f camZ %.1f\n", static_cast<double>(view_->getLastDynamicResolutionScale().x), static_cast<double>(f.hour), static_cast<double>(sun.elevation), static_cast<double>(sun.lux), static_cast<double>(f.cloudCover), static_cast<double>(f.precipitation), cont_->stats().lightning, v.camZ);
         if (realHeadless_) engine_->flushAndWait();   // GPU por software (testes): espera o quadro anterior em vez de pular
         if (renderer_->beginFrame(swap_)) {
             renderer_->render(view_);
@@ -367,7 +376,9 @@ public:
     }
 
     void applyContinentalTier(const ContinentalTier& t) {
-        View::DynamicResolutionOptions dr; dr.enabled = t.dynResMin < 0.99f; dr.minScale = {t.dynResMin, t.dynResMin}; dr.maxScale = {t.dynResMax, t.dynResMax};
+        // resolução dinâmica só sem SSR: com as duas, o SSR do Filament 1.81 lê o histórico do quadro anterior com a escala
+        // errada quando ela muda (chão molhado com reflexos de outras partes da tela, até saturar em branco com o bloom)
+        View::DynamicResolutionOptions dr; dr.enabled = t.dynResMin < 0.99f && !t.ssr; dr.minScale = {t.dynResMin, t.dynResMin}; dr.maxScale = {t.dynResMax, t.dynResMax};
         dr.quality = QualityLevel::MEDIUM;
         view_->setDynamicResolutionOptions(dr);
         View::ScreenSpaceReflectionsOptions ssr; ssr.enabled = t.ssr; ssr.maxDistance = 120.0f; ssr.thickness = 0.4f;
@@ -376,6 +387,7 @@ public:
         ao.aoType = t.gtao ? View::AmbientOcclusionOptions::AmbientOcclusionType::GTAO : View::AmbientOcclusionOptions::AmbientOcclusionType::SAO;
         ao.quality = t.gtao ? QualityLevel::MEDIUM : QualityLevel::LOW;
         view_->setAmbientOcclusionOptions(ao);
+        view_->setShadowingEnabled(true);
         auto& lm = engine_->getLightManager();
         if (auto li = lm.getInstance(sun_); li.isValid()) {
             LightManager::ShadowOptions so = lm.getShadowOptions(li);

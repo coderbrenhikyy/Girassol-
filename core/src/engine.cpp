@@ -450,7 +450,7 @@ void Engine::updateContinentalFrame(gfx::FrameData& frame) {
     const auto now = std::chrono::steady_clock::now();
     const double dt = std::clamp(std::chrono::duration<double>(now - contLast_).count(), 0.0, 0.25);
     contLast_ = now;
-    contAnim_ += dt;
+    contAnim_ = contAnimFreeze_ >= 0 ? contAnimFreeze_ : contAnim_ + dt;
     // clima sob a câmera vindo da mesoescala
     const meso::CellState c = meso_->sampleAt(cont_.camX, cont_.camY);
     frame.cloudCover = static_cast<float>(std::clamp(meso_->cloudAt(cont_.camX, cont_.camY), 0.0, 1.0));
@@ -462,6 +462,16 @@ void Engine::updateContinentalFrame(gfx::FrameData& frame) {
     // física local de 2 km: chuva da mesoescala, insolação, cicatrizes dos tornados
     local_->recenter(cont_.camX, cont_.camY);
     local_->step(dt * 4.0, frame.precipitation, std::clamp(static_cast<double>(frame.sunElevation), 0.0, 1.0) * (1.0 - frame.cloudCover));
+    if (std::getenv("GIRASSOL_LOCALDBG")) {
+        double su = 0, sm = 0, sw = 0, sd = 0; int n = 0;
+        for (int j = -20; j <= 20; j += 4) for (int i = -20; i <= 20; i += 4) { const double x = cont_.camX + i * 20.0, y = cont_.camY + j * 20.0; su += local_->uvAt(x, y); sm += local_->mossAt(x, y); sw += local_->wearAt(x, y); sd += std::fabs(local_->deltaAt(x, y)); ++n; }
+        std::fprintf(stderr, "[local] uv %.3f musgo %.3f desgaste %.3f |delta| %.3f\n", su / n, sm / n, sw / n, sd / n);
+    }
+    // chuva forte também cava ravinas por gotas (orçamento pequeno por quadro: ~45 µs por gota no celular médio)
+    if (frame.precipitation > 0.5) {
+        const int drops = static_cast<int>(std::clamp(static_cast<double>(frame.precipitation) * 4.0, 2.0, 64.0));
+        (void)local_->dropletErosion(drops, ++dropletSeed_);
+    }
     for (const auto& e : meso_->active()) if (e.type == meso::EventType::Tornado) {
         std::size_t& done = scarProgress_[e.id];
         if (e.track.size() > done + 1) {
@@ -487,7 +497,7 @@ bool Engine::continentalGoto(int region) {
         case 2: p = japan_->regionAnchor(japan::Biome::ShallowBay); alt = 18.0; pitch = -0.12; break;
         case 3: p = japan_->regionAnchor(japan::Biome::SouthTropicalSea); alt = 40.0; break;
         case 4: { const japan::D3 f = japan_->peakLocation(); p = {f.x + 34000.0, f.y - 30000.0, 0}; alt = 350.0; yaw = std::atan2(f.x - p.x, f.y - p.y); pitch = 0.07; break; }   // fora da base do cone (38 km)
-        case 5: { const auto& L = japan_->lakes()[1 % japan_->lakes().size()]; p = {L.x + L.radius * 1.15, L.y, 0}; alt = 6.0; yaw = std::atan2(L.x - p.x, L.y - p.y); pitch = -0.1; break; }
+        case 5: { const auto& L = japan_->lakes()[1 % japan_->lakes().size()]; p = {L.x + L.radius + 25.0, L.y, 0}; alt = 1.7; yaw = std::atan2(L.x - p.x, L.y - p.y); pitch = -0.04; break; }   // na praia, olhando o lago
         case 6: {
             const meso::SevereEvent* best = nullptr; double bd = 1e18;
             for (const auto& e : meso_->active()) { const double d = std::hypot(e.x - cont_.camX, e.y - cont_.camY); if (d < bd) { bd = d; best = &e; } }
@@ -531,13 +541,14 @@ std::string Engine::continentalJson() {
     const gfx::ContinentalStats st = renderBackend_ ? renderBackend_->continentalStats() : gfx::ContinentalStats{};
     const gfx::ContinentalTier t = currentTier();
     const meso::CellState c = meso_->sampleAt(cont_.camX, cont_.camY);
+    const double raios = meso::lightningAt(meso_->active(), 0.0, cont_.camX, cont_.camY).ratePerMin;   // taxa das tempestades visíveis
     std::ostringstream o;
     o.precision(7);
     o << "{\"x\":" << cont_.camX << ",\"y\":" << cont_.camY << ",\"alt\":" << cont_.camZ << ",\"solo\":" << s.elevation
       << ",\"bioma\":\"" << japan::biomeName(s.biome) << "\",\"areaKm2\":" << japan::kTargetLandKm2 << ",\"t2\":" << c.t2 << ",\"cape\":" << c.cape
       << ",\"srh\":" << c.srh << ",\"chuva\":" << meso_->rainAt(cont_.camX, cont_.camY) << ",\"nuvens\":" << meso_->cloudAt(cont_.camX, cont_.camY)
       << ",\"perfil\":\"" << t.name << "\",\"render\":{\"nos\":" << st.nodes << ",\"pendentes\":" << st.nodesPending << ",\"triangulos\":" << st.triangles
-      << ",\"arvores\":" << st.trees << ",\"folhas\":" << st.leaves << ",\"grama\":" << st.grassBlades << ",\"detritos\":" << st.debris << "},\"clima\":" << meso_->json(10) << "}";
+      << ",\"arvores\":" << st.trees << ",\"folhas\":" << st.leaves << ",\"grama\":" << st.grassBlades << ",\"detritos\":" << st.debris << ",\"rochas\":" << st.rocks << "},\"raiosPorMin\":" << raios << ",\"clima\":" << meso_->json(10) << "}";
     return o.str();
 }
 

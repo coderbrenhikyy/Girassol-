@@ -3,6 +3,9 @@
 // meteorologia de mesoescala (bandas espirais e olho dos furacões), espalhamento Henyey–Greenstein duplo (borda prateada),
 // efeito Beer–Powder, iluminação quente por baixo no crepúsculo, relâmpagos internos. Funil do tornado (Burgers–Rott),
 // tubo de condensação da tromba d'água e colar de spray. Desenhado numa caixa ao redor da câmera (faces internas).
+// Mesociclone: a base da supercélula gira em torno do eixo do tornado (perfil de velocidade ~ V r⁻¹ fora do núcleo),
+// por mapa de fluxo em duas fases (sem acúmulo de cisalhamento). Relâmpagos localizados (posição/brilho vindos do
+// processo de Poisson do núcleo) iluminam a nuvem por dentro (o canal nuvem-solo é geometria própria: girassol_lightning).
 material {
     name : GirassolVolumetricCloudTornado,
     shadingModel : unlit,
@@ -19,6 +22,7 @@ material {
         { type : float4, name : vortex },      // centro relativo (x, y do solo, z), r_c
         { type : float4, name : vortexInfo },  // vmax, tipo (1 tornado, 2 tromba), spray, ativo
         { type : float, name : lightning },
+        { type : float4, name : flashPos },    // relâmpago: x, solo (y), z relativos; w = 1 nuvem-solo
         { type : float, name : timeSec },
         { type : float, name : globalCover }
     ],
@@ -57,11 +61,31 @@ fragment {
         float hBase = 1500.0, hTop = 9000.0;
         float hn = clamp((alt - hBase) / (hTop - hBase), 0.0, 1.0);
         float profile = smoothstep(0.0, 0.08, hn) * smoothstep(1.0, 0.55, hn);
-        vec3 q = (p + vec3(materialParams.camAbs.x * 1000.0, 0.0, -materialParams.camAbs.y * 1000.0)) / 9000.0;
+        vec3 off = vec3(materialParams.camAbs.x * 1000.0, 0.0, -materialParams.camAbs.y * 1000.0);
+        vec3 q = (p + off) / 9000.0;
         q.x += materialParams.timeSec * 0.0015;
         float n = texture(materialParams_noise3d, q).r;
+        float meso = 0.0;
+        if (materialParams.vortexInfo.w > 0.5 && materialParams.vortexInfo.y < 1.5) {
+            vec3 rel = p - materialParams.vortex.xyz;
+            float r = length(rel.xz);
+            const float Rm = 4500.0;                                         // raio do mesociclone
+            meso = smoothstep(Rm * 2.2, Rm * 0.6, r) * smoothstep(800.0, 1600.0, alt) * smoothstep(8000.0, 5000.0, alt);
+            if (meso > 0.01) {
+                // rotação ciclônica (anti-horária vista de cima): ω = V / r, V ≈ 30 m/s; mapa de fluxo de 2 fases (período 60 s)
+                float om = 30.0 / max(r, 700.0) * meso, Tp = 60.0;
+                float ph0 = fract(materialParams.timeSec / Tp), ph1 = fract(ph0 + 0.5);
+                float a0 = om * Tp * (ph0 - 0.5), a1 = om * Tp * (ph1 - 0.5);
+                vec2 r0 = vec2(cos(a0) * rel.x + sin(a0) * rel.z, -sin(a0) * rel.x + cos(a0) * rel.z);
+                vec2 r1 = vec2(cos(a1) * rel.x + sin(a1) * rel.z, -sin(a1) * rel.x + cos(a1) * rel.z);
+                vec3 q0 = (vec3(materialParams.vortex.x + r0.x, p.y, materialParams.vortex.z + r0.y) + off) / 9000.0;
+                vec3 q1 = (vec3(materialParams.vortex.x + r1.x, p.y, materialParams.vortex.z + r1.y) + off) / 9000.0;
+                float nm = mix(texture(materialParams_noise3d, q0).r, texture(materialParams_noise3d, q1).r, abs(1.0 - 2.0 * ph0));
+                n = mix(n, nm, meso);
+            }
+        }
         float detail = texture(materialParams_noise3d, q * 4.3 + vec3(0.3, 0.1, 0.7)).r;
-        float cov = clamp(max(coverAt, materialParams.globalCover), 0.0, 1.0);
+        float cov = clamp(max(max(coverAt, materialParams.globalCover), meso * 0.9), 0.0, 1.0);   // torre da supercélula
         float base = clamp((n - (1.0 - cov)) / max(cov, 0.05), 0.0, 1.0);
         float d = clamp(base - 0.35 * (1.0 - detail) * (1.0 - base), 0.0, 1.0) * profile;
         return d * 0.035 + funnel(p) * 0.03;
@@ -106,7 +130,7 @@ fragment {
                 }
             }
         }
-        if (t1 <= t0) { material.baseColor = vec4(L, 1.0 - T); return; }
+        if (t1 <= t0) { material.baseColor = vec4(clamp(L, vec3(0.0), vec3(64.0)), clamp(1.0 - T, 0.0, 1.0)); return; }
         int steps = materialParams.steps;
         float dt = (t1 - t0) / float(steps);
         for (int i = 0; i < 128; i++) {
@@ -126,12 +150,17 @@ fragment {
             vec3 under = mix(vec3(1.0, 0.55, 0.30), vec3(1.0), smoothstep(-0.05, 0.35, materialParams.sunDir.y)) * smoothstep(3000.0, 1500.0, alt) * 0.35;
             vec3 sun = materialParams.sunColor * (beer * phase * 8.0 * mix(1.0, powder * 2.0, 0.5));
             vec3 amb = vec3(0.45, 0.52, 0.62) * (0.25 + 0.75 * clamp(materialParams.sunDir.y + 0.2, 0.0, 1.0)) + under;
-            vec3 flash = vec3(0.75, 0.8, 1.0) * materialParams.lightning * 6.0 * smoothstep(5000.0, 2000.0, alt);
+            float fd = length(p.xz - materialParams.flashPos.xz);
+            // de dia o clarão interno quase não muda o brilho da nuvem (já iluminada pelo sol); à noite domina
+            float dark = 1.0 - 0.85 * smoothstep(-0.05, 0.25, materialParams.sunDir.y);
+            vec3 flash = vec3(0.75, 0.8, 1.0) * materialParams.lightning * 6.0 * dark * exp(-fd / 6000.0) * smoothstep(9000.0, 2500.0, alt);
             vec3 Si = (sun + amb + flash) * d;
             float Ti = exp(-d * dt);
             L += T * (Si - Si * Ti) / max(d, 1e-5);
             T *= Ti;
         }
-        material.baseColor = vec4(L, 1.0 - T);   // pré-multiplicado
+        // pré-multiplicado; limitado e sem NaN (um único pixel inválido contaminaria o histórico do SSR para sempre)
+        if (any(isnan(L)) || isnan(T)) { L = vec3(0.0); T = 1.0; }
+        material.baseColor = vec4(clamp(L, vec3(0.0), vec3(64.0)), clamp(1.0 - T, 0.0, 1.0));
     }
 }

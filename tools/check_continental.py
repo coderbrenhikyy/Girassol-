@@ -19,7 +19,7 @@ def main(prefix):
     def chk(c, msg):
         nonlocal ok
         print(("OK   " if c else "FALHA"), msg); ok = ok and c
-    st = {n: json.load(open(f"{prefix}_{n}.json")) for n in ["prado", "baia", "tornado", "tromba", "furacao", "lago_cima"]}
+    st = {n: json.load(open(f"{prefix}_{n}.json")) for n in ["prado", "baia", "tornado", "tromba", "furacao", "lago_cima", "lago", "cordilheira", "relampago"]}
     # (c) árvores com galhos e folhas instanciadas + grama
     p = st["prado"]
     chk(p["trees"] > 5 and p["leafCards"] > 1000 and p["leaves"] > 7 * p["leafCards"] * 0.99, f"prado: {p['trees']} árvores, {p['leafCards']} raminhos, {p['leaves']} folhas individuais")
@@ -51,6 +51,36 @@ def main(prefix):
     w, h, d = load(f"{prefix}_furacao.ppm")
     top = px(d, w, w // 2, 10)
     chk(top[2] > top[0] + 25, f"olho do furacão: céu azul visível de dentro {top}")
+    # matacões facetados instanciados nas margens dos lagos e no tálus da cordilheira
+    chk(st["lago"]["rocks"] > 20, f"lago: {st['lago']['rocks']} matacões na margem")
+    chk(st["cordilheira"]["rocks"] > 20, f"cordilheira: {st['cordilheira']['rocks']} matacões no tálus")
+    # relâmpago nuvem-solo: canal brilhante, fino e longo na vertical; cena mais clara que o tornado sem raio
+    r = st["relampago"]
+    chk(r["lightning"] > 0.3 and r["cg"] == 1, f"relâmpago nuvem-solo no quadro (brilho {r['lightning']:.2f})")
+    w, h, d = load(f"{prefix}_relampago.ppm")
+    # canal: linha fina mais clara que o fundo 6 px à esquerda e à direita; segue o ziguezague (±3 px por linha)
+    bright = []
+    for y in range(h):
+        row = set()
+        for x in range(6, w - 6):
+            c, l, rr = px(d, w, x, y), px(d, w, x - 6, y), px(d, w, x + 6, y)
+            if min(c) > 180 and sum(c) > sum(l) + 40 and sum(c) > sum(rr) + 40:
+                row.add(x)
+        bright.append(row)
+    run = {}
+    bestRun = 0
+    for y in range(h):
+        nxt = {}
+        for x in bright[y]:
+            prev = max([run.get(x + k, 0) for k in range(-3, 4)] + [0])
+            nxt[x] = prev + 1
+            bestRun = max(bestRun, nxt[x])
+        run = nxt
+    chk(bestRun > h * 0.03, f"canal do raio visível: {bestRun} linhas contínuas de canal fino")
+    def mean(name):
+        w2, h2, d2 = load(f"{prefix}_{name}.ppm")
+        return sum(sum(px(d2, w2, x, y)) for y in range(0, h2, 6) for x in range(0, w2, 6)) / ((h2 // 6 + 1) * (w2 // 6 + 1) * 3)
+    chk(mean("relampago") > mean("tornado") * 1.05, f"o clarão ilumina a cena ({mean('relampago'):.0f} vs {mean('tornado'):.0f})")
     return 0 if ok else 1
 
 if __name__ == "__main__":

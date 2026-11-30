@@ -19,6 +19,7 @@
 #include <filament/Camera.h>
 #include <filament/Engine.h>
 #include <filament/IndexBuffer.h>
+#include <filament/LightManager.h>
 #include <filament/Material.h>
 #include <filament/MaterialInstance.h>
 #include <filament/RenderableManager.h>
@@ -137,6 +138,15 @@ struct ContinentalScene::Impl {
     // vegetação
     InstancedSet treeBark[3][2], treeLeaves[3][2], grass;
     bot::TreeModel models[3][2];
+    // rochas/matacões: 2 formas × 2 LOD (fraturas de 320 e 80 triângulos)
+    InstancedSet rocks[2][2]; bot::RockModel rockModels[2][2]; int rocksPlaced = 0;
+    Texture* dummyInst = nullptr;
+    // relâmpago: luz direcional de clarão (sem sombra), brilho/posição do processo de Poisson do núcleo
+    utils::Entity flashLight{}; meso::LightningFlash flash;
+    // canal nuvem-solo: fita emissiva em ziguezague (3 vértices por ponto: borda, eixo, borda)
+    static constexpr int kBoltMain = 65, kBoltBranch = 28;   // 2⁶ + 1 pontos: deslocamento do ponto médio exato
+    Material* matBolt = nullptr; MaterialInstance* miBolt = nullptr; VertexBuffer* boltVb = nullptr; IndexBuffer* boltIb = nullptr;
+    utils::Entity bolt{}; bool boltInScene = false;
     double vegOriginX = 1e18, vegOriginY = 1e18, grassOriginX = 1e18, grassOriginY = 1e18;
     int treesPlaced = 0; long long leavesPlaced = 0, leavesIndividualPlaced = 0, bladesPlaced = 0;
     // partículas e nuvens
@@ -300,6 +310,9 @@ struct ContinentalScene::Impl {
             }
             surf[k] = ws;
             if (ws > h + 0.02) anyWater = true;
+            // altura acima da linha d'água mais próxima (mar ou lago): faixa de margem molhada/espraiamento no shader
+            const double shoreRef = ws > -1e8 ? ws : (h < 12.0 ? 0.0 : -1e9);
+            v.cust.w = half(static_cast<float>(shoreRef > -1e8 ? std::clamp(h - shoreRef, -4.0, 16.0) : 16.0));
         }
         // saias
         const float skirt = static_cast<float>(sp * 3.0 + 2.0);
@@ -504,6 +517,10 @@ struct ContinentalScene::Impl {
             }
             if (dens <= 0 || rk > dens) continue;
             if (v.world->slopeDeg(x, y, 6.0) > 35.0) continue;
+            if (std::hypot(x - v.camX, y - v.camY) < 6.0) continue;   // clareira: nenhum tronco atravessa a câmera
+            bool shore = false;   // praia e barranco baixo dos lagos ficam sem árvores (a água sobe e desce ali)
+            for (const auto& Lk : v.world->lakes()) if (std::hypot(x - Lk.x, y - Lk.y) < Lk.radius * 1.3 && s.elevation - Lk.surface < 4.0) { shore = true; break; }
+            if (shore) continue;
             const int sp = s.elevation > 1700 ? 0 : s.elevation > 900 ? (rk < dens * 0.6 ? 1 : 0) : (rk < dens * 0.7 ? 2 : 1);
             const int lod = c.first < T.treeNear ? 0 : 1;
             // orçamento em instâncias (raminhos) — cada raminho desenha 7 folhas ou 24 acículas
@@ -526,6 +543,52 @@ struct ContinentalScene::Impl {
             fillSet(treeLeaves[sp][lod], tex[sp][lod], cnt[sp][lod], box);
         }
         treesPlaced = trees; leavesPlaced = leaves; leavesIndividualPlaced = leavesIndividual;
+        placeRocks(v);
+    }
+
+    // matacões: margens (praias, lagos, linha d'água), tálus no pé dos paredões e campos de lava
+    void placeRocks(const ContinentalView& v) {
+        const ContinentalTier& T = v.tier;
+        const double R = std::min(static_cast<double>(T.treeFar), 420.0), spacing = 5.0, nearR = 90.0;
+        std::vector<float4> tex[2][2]; int cnt[2][2] = {};
+        const int N = static_cast<int>(R / spacing);
+        const auto gx0 = static_cast<std::int64_t>(std::floor(v.camX / spacing)), gy0 = static_cast<std::int64_t>(std::floor(v.camY / spacing));
+        int placed = 0;
+        for (int j = -N; j <= N; ++j) for (int i = -N; i <= N; ++i) {
+            const double dc = std::hypot(i, j) * spacing;
+            if (dc > R) continue;
+            const std::int64_t gi = gx0 + i, gj = gy0 + j;
+            std::uint64_t h = static_cast<std::uint64_t>(gi) * 0xA24BAED4963EE407ULL ^ static_cast<std::uint64_t>(gj) * 0x9FB21C651E98DF25ULL;
+            h ^= h >> 31; h *= 0xBF58476D1CE4E5B9ULL; h ^= h >> 29;
+            const double rk = (h & 0xFFFF) / 65535.0;
+            if (rk > 0.4) continue;   // nenhuma regra passa de 0,35
+            const double x = (gi + ((h >> 16) & 0xFF) / 255.0) * spacing, y = (gj + ((h >> 24) & 0xFF) / 255.0) * spacing;
+            const japan::Sample s = v.world->sample(x, y, 2.0);
+            const double slope = v.world->slopeDeg(x, y, 4.0);
+            double dens = 0, smin = 0.4, smax = 1.4, hue = 0.25;
+            double ws = 0.0;
+            for (const auto& Lk : v.world->lakes()) if (std::hypot(x - Lk.x, y - Lk.y) < Lk.radius * 1.15) { ws = Lk.surface; hue = Lk.volcanic ? 0.85 : 0.3; break; }
+            const double above = s.elevation - ws;
+            if (above > -1.2 && above < 3.0 && slope < 30.0 && s.biome != japan::Biome::DeepOcean) { dens = s.biome == japan::Biome::Beach ? 0.20 : 0.32; smin = 0.3; smax = 1.3; }   // margem
+            else if (slope > 26.0 && slope < 42.0 && (s.biome == japan::Biome::Alpine || s.biome == japan::Biome::Volcanic || s.biome == japan::Biome::ForestHills)) { dens = 0.22; smin = 0.5; smax = 2.4; hue = 0.45; }   // tálus
+            else if (s.biome == japan::Biome::Volcanic && slope < 26.0) { dens = 0.10; smin = 0.4; smax = 1.8; hue = 0.9; }   // lava em blocos
+            else if (s.biome == japan::Biome::Alpine && s.elevation > 2400) { dens = 0.12; smin = 0.4; smax = 1.6; hue = 0.35; }
+            if (s.biome == japan::Biome::Volcanic) hue = 0.9;
+            if (dens <= 0 || rk > dens) continue;
+            const int lod = dc < nearR ? 0 : 1, shape = static_cast<int>((h >> 33) & 1);
+            if (cnt[shape][lod] >= rocks[shape][lod].capacity) continue;
+            const double u = ((h >> 40) & 0xFF) / 255.0;
+            const float scale = static_cast<float>(smin + (smax - smin) * u * u);           // muitos pequenos, poucos grandes
+            const double ground = s.elevation + (v.local ? v.local->deltaAt(x, y) : 0.0);
+            const float th = static_cast<float>(((h >> 48) & 0xFF) / 255.0 * 6.2831853);
+            tex[shape][lod].push_back(float4{static_cast<float>(x - vegOriginX), static_cast<float>(ground) - 0.18f * scale, static_cast<float>(-(y - vegOriginY)), scale});
+            tex[shape][lod].push_back(float4{std::cos(th), std::sin(th), 0.0f, static_cast<float>(std::clamp(hue + 0.15 * (u - 0.5), 0.0, 1.0))});
+            ++cnt[shape][lod]; ++placed;
+        }
+        const float Rf = static_cast<float>(R + 64);
+        Box box; box.set(float3{-Rf, -100.0f, -Rf}, float3{Rf, 4200.0f, Rf});
+        for (int sh = 0; sh < 2; ++sh) for (int lod = 0; lod < 2; ++lod) fillSet(rocks[sh][lod], tex[sh][lod], cnt[sh][lod], box);
+        rocksPlaced = placed;
     }
 
     void placeGrass(const ContinentalView& v) {
@@ -582,6 +645,7 @@ ContinentalScene::ContinentalScene(Engine& engine, Scene& scene, const std::stri
     Impl& d = *d_;
     d.matTerrain = d.load("girassol_ultra_pbr_pom"); d.matLeaves = d.load("girassol_leaves"); d.matWater = d.load("girassol_ocean_lake");
     d.matParticles = d.load("girassol_particles"); d.matClouds = d.load("girassol_volumetric_cloud_tornado");
+    d.matBolt = d.load("girassol_lightning");
     if (!d.matTerrain || !d.matLeaves) return;
     const ProcTexture rock = synthesizeSurface(ProcSurface::Rock, 512), bark = synthesizeSurface(ProcSurface::Bark, 256);
     d.rockA = Impl::rgba8(engine, rock.res, rock.albedo, true); d.rockD = Impl::rgba8(engine, rock.res, rock.detail, false);
@@ -593,10 +657,10 @@ ContinentalScene::ContinentalScene(Engine& engine, Scene& scene, const std::stri
     d.miTerrain->setParameter("barkAlbedo", d.barkA, smp); d.miTerrain->setParameter("barkDetail", d.barkD, smp);
     d.miTerrain->setParameter("mode", 0.0f); d.miTerrain->setParameter("wetness", 0.0f); d.miTerrain->setParameter("snowLine", 3400.0f);
     {   // o terreno não usa instâncias, mas o parâmetro precisa de uma textura válida
-        Texture* dummy = Texture::Builder().width(1).height(1).levels(1).sampler(Texture::Sampler::SAMPLER_2D).format(Texture::InternalFormat::RGBA32F).build(engine);
+        d.dummyInst = Texture::Builder().width(1).height(1).levels(1).sampler(Texture::Sampler::SAMPLER_2D).format(Texture::InternalFormat::RGBA32F).build(engine);
         std::vector<float4> one{float4{0}};
-        dummy->setImage(engine, 0, ownedPixels(std::move(one), Texture::Format::RGBA, Texture::Type::FLOAT));
-        d.miTerrain->setParameter("instData", dummy, TextureSampler(TextureSampler::MinFilter::NEAREST, TextureSampler::MagFilter::NEAREST));
+        d.dummyInst->setImage(engine, 0, ownedPixels(std::move(one), Texture::Format::RGBA, Texture::Type::FLOAT));
+        d.miTerrain->setParameter("instData", d.dummyInst, TextureSampler(TextureSampler::MinFilter::NEAREST, TextureSampler::MagFilter::NEAREST));
     }
     if (d.matWater) d.miWater = d.matWater->createInstance();
     // árvores: 3 espécies × 2 LOD
@@ -614,6 +678,46 @@ ContinentalScene::ContinentalScene(Engine& engine, Scene& scene, const std::stri
     const bot::GrassPatch g = bot::generateGrassPatch(420, 2.0f, 5);
     d.initSet(d.grass, Impl::meshVb(engine, g.vertices, true), d.meshIb(g.indices), static_cast<std::uint32_t>(g.indices.size()), d.matLeaves, 8000, true, 2.0f);
     d.grass.perInstanceLeaves = g.blades;
+    // matacões facetados (mesmo material PBR/POM em modo 2: triplanar, musgo no topo, molhados sob chuva)
+    for (int shape = 0; shape < 2; ++shape) for (int lod = 0; lod < 2; ++lod) {
+        d.rockModels[shape][lod] = bot::generateBoulder(static_cast<std::uint32_t>(31 + shape * 7), lod == 0 ? 2 : 1, 7);
+        const auto& m = d.rockModels[shape][lod];
+        d.initSet(d.rocks[shape][lod], Impl::meshVb(engine, m.vertices, false), d.meshIb(m.indices), static_cast<std::uint32_t>(m.indices.size()), d.matTerrain, lod == 0 ? 1200 : 2400, false, 0);
+        d.rocks[shape][lod].mi->setParameter("mode", 2.0f);
+    }
+    if (d.matBolt) {
+        d.miBolt = d.matBolt->createInstance();
+        constexpr int nPts = Impl::kBoltMain + Impl::kBoltBranch, nV = nPts * 3;
+        d.boltVb = VertexBuffer::Builder().vertexCount(nV).bufferCount(1)
+            .attribute(VertexAttribute::POSITION, 0, VertexBuffer::AttributeType::FLOAT3, 0, 16)
+            .attribute(VertexAttribute::COLOR, 0, VertexBuffer::AttributeType::UBYTE4, 12, 16).normalized(VertexAttribute::COLOR).build(engine);
+        std::vector<std::uint16_t> idx;
+        auto strip = [&](int first, int count) {   // 4 triângulos por segmento (borda-eixo-borda)
+            for (int k = 0; k + 1 < count; ++k) {
+                const auto a = static_cast<std::uint16_t>((first + k) * 3), b = static_cast<std::uint16_t>((first + k + 1) * 3);
+                for (int side = 0; side < 2; ++side) {
+                    const auto o = static_cast<std::uint16_t>(side), c = static_cast<std::uint16_t>(side + 1);
+                    idx.insert(idx.end(), {static_cast<std::uint16_t>(a + o), static_cast<std::uint16_t>(b + o), static_cast<std::uint16_t>(a + c),
+                                           static_cast<std::uint16_t>(a + c), static_cast<std::uint16_t>(b + o), static_cast<std::uint16_t>(b + c)});
+                }
+            }
+        };
+        strip(0, Impl::kBoltMain); strip(Impl::kBoltMain, Impl::kBoltBranch);
+        d.boltIb = IndexBuffer::Builder().indexCount(static_cast<std::uint32_t>(idx.size())).bufferType(IndexBuffer::IndexType::USHORT).build(engine);
+        const auto icount = static_cast<std::uint32_t>(idx.size());
+        d.boltIb->setBuffer(engine, owned(std::move(idx)));
+        d.bolt = utils::EntityManager::get().create();
+        Box big; big.set(float3{-2e5f}, float3{2e5f});
+        RenderableManager::Builder(1).boundingBox(big).geometry(0, RenderableManager::PrimitiveType::TRIANGLES, d.boltVb, d.boltIb, 0, icount)
+            .material(0, d.miBolt).castShadows(false).receiveShadows(false).culling(false).priority(5).build(engine, d.bolt);
+    }
+    {
+        d.flashLight = utils::EntityManager::get().create();
+        // luz PONTUAL na nuvem (o Filament só admite uma luz direcional: a do sol)
+        LightManager::Builder(LightManager::Type::POINT).color(float3{0.80f, 0.85f, 1.0f}).intensityCandela(0.0f)
+            .position(float3{0, 4000, 0}).falloff(60000.0f).castShadows(false).build(engine, d.flashLight);
+        scene.addEntity(d.flashLight);
+    }
     // quad compartilhado (partículas) e caixa das nuvens
     {
         struct QV { float3 p; float2 uv; };
@@ -670,11 +774,18 @@ ContinentalScene::~ContinentalScene() {
     for (auto& a : d.treeBark) for (auto& s : a) killSet(s);
     for (auto& a : d.treeLeaves) for (auto& s : a) killSet(s);
     killSet(d.grass);
+    for (auto& a : d.rocks) for (auto& s : a) killSet(s);
+    if (!d.flashLight.isNull()) { d.scene.remove(d.flashLight); d.engine.destroy(d.flashLight); em.destroy(d.flashLight); }
+    if (!d.bolt.isNull()) { if (d.boltInScene) d.scene.remove(d.bolt); d.engine.destroy(d.bolt); em.destroy(d.bolt); }
+    if (d.miBolt) d.engine.destroy(d.miBolt);
+    if (d.boltVb) d.engine.destroy(d.boltVb);
+    if (d.boltIb) d.engine.destroy(d.boltIb);
+    if (d.matBolt) d.engine.destroy(d.matBolt);
     for (utils::Entity* e : {&d.particles, &d.clouds}) if (!e->isNull()) { d.scene.remove(*e); d.engine.destroy(*e); em.destroy(*e); }
     for (auto& [r, ib] : d.terrIb) { (void)r; d.engine.destroy(ib); }
     for (auto& [r, ib] : d.waterIb) { (void)r; d.engine.destroy(ib); }
     for (MaterialInstance* mi : {d.miTerrain, d.miWater, d.miParticles, d.miClouds}) if (mi) d.engine.destroy(mi);
-    for (Texture* t : {d.rockA, d.rockD, d.barkA, d.barkD, d.noise3d, d.coverage}) if (t) d.engine.destroy(t);
+    for (Texture* t : {d.rockA, d.rockD, d.barkA, d.barkD, d.noise3d, d.coverage, d.dummyInst}) if (t) d.engine.destroy(t);
     for (VertexBuffer* vb : {d.quadVb, d.boxVb}) if (vb) d.engine.destroy(vb);
     for (IndexBuffer* ib : {d.quadIb, d.boxIb}) if (ib) d.engine.destroy(ib);
     for (Material* m : {d.matTerrain, d.matLeaves, d.matWater, d.matParticles, d.matClouds}) if (m) d.engine.destroy(m);
@@ -700,6 +811,68 @@ void ContinentalScene::update(const ContinentalView& v, Camera& camera, const Su
     ++d.frame;
     auto& tm = d.engine.getTransformManager();
     const ContinentalTier& T = v.tier;
+    // relâmpagos das tempestades ativas (função pura do tempo de tela: igual em todo quadro e em todo aparelho)
+    d.flash = v.weather ? meso::lightningAt(v.weather->active(), v.timeSec, v.camX, v.camY, v.world->seed()) : meso::LightningFlash{};
+    static const bool noFlash = [] { const char* e = std::getenv("GIRASSOL_GFX_DEBUG"); return e && (std::atoi(e) & 512); }();   // depuração: sem relâmpagos
+    if (noFlash) d.flash = meso::LightningFlash{};
+    if (!d.flashLight.isNull()) {
+        auto& lm = d.engine.getLightManager();
+        const auto li = lm.getInstance(d.flashLight);
+        // fonte na nuvem a ~3 km de altitude sobre o ponto do flash: E = I / d² ≈ 2 klux a 5 km para brilho 1
+        // (o céu inteiro também clareia pelo IBL no backend)
+        const float3 at{static_cast<float>(d.flash.x - v.camX), static_cast<float>(3000.0 - v.camZ), static_cast<float>(-(d.flash.y - v.camY))};
+        lm.setPosition(li, at);
+        lm.setIntensityCandela(li, static_cast<float>(std::min(d.flash.intensity, 2.0) * 2000.0 * 25.0e6));
+    }
+    // canal nuvem-solo (fita voltada para a câmera, na distância real: névoa e profundidade corretas)
+    if (!d.bolt.isNull()) {
+        const bool show = d.flash.cloudToGround && d.flash.intensity > 0.02;
+        if (show) {
+            const double ground = std::max(0.0, v.world->elevation(d.flash.x, d.flash.y, 20.0));
+            const double baseAbs = std::max(1500.0, ground + 600.0);   // base da nuvem
+            const float3 g{static_cast<float>(d.flash.x - v.camX), static_cast<float>(ground - v.camZ), static_cast<float>(-(d.flash.y - v.camY))};
+            const float H = static_cast<float>(baseAbs - ground);
+            // ziguezague por deslocamento do ponto médio (determinístico por descarga; as descargas de retorno de um mesmo
+            // flash reusam o canal ionizado, como na natureza)
+            std::uint64_t st = static_cast<std::uint64_t>(std::llround(d.flash.x)) * 0x9E3779B97F4A7C15ULL ^ static_cast<std::uint64_t>(std::llround(d.flash.y));
+            auto rnd = [&st]() { st += 0x9E3779B97F4A7C15ULL; std::uint64_t z = st; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL; z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL; z ^= z >> 31; return static_cast<float>((z >> 40) * (1.0 / 16777216.0)) * 2.0f - 1.0f; };
+            std::vector<float3> P(Impl::kBoltMain);
+            P.front() = g + float3{0, H, 0}; P.back() = g;
+            for (int step = (Impl::kBoltMain - 1) / 2; step >= 1; step /= 2)
+                for (int i = step; i < Impl::kBoltMain - 1; i += 2 * step) {
+                    const auto a = static_cast<std::size_t>(i - step), b = static_cast<std::size_t>(i + step);
+                    const float span = length(P[b] - P[a]);
+                    P[static_cast<std::size_t>(i)] = (P[a] + P[b]) * 0.5f + float3{rnd(), rnd() * 0.3f, rnd()} * (span * 0.22f);
+                }
+            std::vector<float3> B(Impl::kBoltBranch);
+            const float3 b0 = P[static_cast<std::size_t>(Impl::kBoltMain * 2 / 5)];
+            const float3 bdir = normalize(float3{rnd(), -1.3f, rnd()});
+            for (int i = 0; i < Impl::kBoltBranch; ++i) {
+                const float u = static_cast<float>(i) / (Impl::kBoltBranch - 1);
+                B[static_cast<std::size_t>(i)] = b0 + bdir * (u * H * 0.35f) + float3{rnd(), rnd() * 0.3f, rnd()} * (H * 0.012f * u);
+            }
+            struct BV { float3 p; std::uint8_t c[4]; };
+            std::vector<BV> verts;
+            verts.reserve(static_cast<std::size_t>(Impl::kBoltMain + Impl::kBoltBranch) * 3);
+            auto ribbon = [&](const std::vector<float3>& L, float bright) {
+                for (std::size_t i = 0; i < L.size(); ++i) {
+                    const float3 q = L[i], seg = normalize(L[std::min(i + 1, L.size() - 1)] - L[i > 0 ? i - 1 : 0] + float3{0, 1e-4f, 0});
+                    const float dist = length(q);
+                    const float w = std::max(2.5f, dist * 0.0028f);   // ~1,5 pixel a qualquer distância
+                    float3 side = cross(seg, q / std::max(dist, 1.0f));
+                    side = length(side) > 1e-4f ? normalize(side) * w : float3{w, 0, 0};
+                    const auto a = static_cast<std::uint8_t>(std::clamp(bright, 0.0f, 1.0f) * 255);
+                    verts.push_back({q - side, {255, 255, 255, 0}});
+                    verts.push_back({q, {255, 255, 255, a}});
+                    verts.push_back({q + side, {255, 255, 255, 0}});
+                }
+            };
+            ribbon(P, 1.0f); ribbon(B, 0.6f);
+            d.boltVb->setBufferAt(d.engine, 0, owned(std::move(verts)));
+            d.miBolt->setParameter("intensity", static_cast<float>(std::min(d.flash.intensity, 2.0)));
+            if (!d.boltInScene) { d.scene.addEntity(d.bolt); d.boltInScene = true; }
+        } else if (d.boltInScene) { d.scene.remove(d.bolt); d.boltInScene = false; }
+    }
     // câmera: na origem, olhando pela direção (yaw 0 = norte = −Z)
     const double cp = std::cos(v.pitch), spch = std::sin(v.pitch);
     const float3 fwd{static_cast<float>(std::sin(v.yaw) * cp), static_cast<float>(spch), static_cast<float>(-std::cos(v.yaw) * cp)};
@@ -824,6 +997,7 @@ void ContinentalScene::update(const ContinentalView& v, Camera& camera, const Su
     d.miTerrain->setParameter("snowLine", static_cast<float>(snowLine));
     d.miTerrain->setParameter("wetness", std::clamp(rainMmH / 6.0f, 0.0f, 1.0f));
     d.miTerrain->setParameter("timeSec", t);
+    d.miTerrain->setParameter("camAlt", static_cast<float>(v.camZ));
     d.miTerrain->setParameter("wind", float3{0});
     d.miTerrain->setParameter("vortex", float4{0, 0, 0, 1});
     d.miTerrain->setParameter("vortexStrength", 0.0f);
@@ -865,6 +1039,10 @@ void ContinentalScene::update(const ContinentalView& v, Camera& camera, const Su
         }
     }
     setVeg(d.grass, d.grassOriginX, d.grassOriginY);
+    for (auto& a : d.rocks) for (auto& rs : a) {
+        setVeg(rs, d.vegOriginX, d.vegOriginY);
+        if (!rs.e.isNull()) { rs.mi->setParameter("wetness", std::clamp(rainMmH / 6.0f, 0.0f, 1.0f)); rs.mi->setParameter("pomSteps", 0); rs.mi->setParameter("snowLine", 1e9f); }
+    }
     // ── partículas de detritos/spray
     auto& em = utils::EntityManager::get();
     const int wantParticles = vortex && vd < 25000.0 ? std::clamp(T.instanceBudget / 200, 400, 3000) : 0;
@@ -906,10 +1084,10 @@ void ContinentalScene::update(const ContinentalView& v, Camera& camera, const Su
         d.miClouds->setParameter("steps", T.volumetricSteps);
         d.miClouds->setParameter("vortex", vortexRel);
         d.miClouds->setParameter("vortexInfo", vortexInfo);
-        bool storm = false;
-        if (v.weather) for (const auto& e : v.weather->active()) storm = storm || (e.type == meso::EventType::Hurricane && std::hypot(e.x - v.camX, e.y - v.camY) < e.outerRadius) || (e.type == meso::EventType::Tornado && std::hypot(e.x - v.camX, e.y - v.camY) < 40e3);
-        const double flash = storm ? std::pow(std::max(0.0, std::sin(v.timeSec * 7.3) * std::sin(v.timeSec * 2.1 + 1.3)), 24.0) : 0.0;
-        d.miClouds->setParameter("lightning", static_cast<float>(flash));
+        const meso::LightningFlash& F = d.flash;
+        const double fg = std::max(0.0, v.world->elevation(F.x, F.y, 50.0));
+        d.miClouds->setParameter("lightning", static_cast<float>(std::min(F.intensity, 2.0)));
+        d.miClouds->setParameter("flashPos", float4{static_cast<float>(F.x - v.camX), static_cast<float>(fg - v.camZ), static_cast<float>(-(F.y - v.camY)), F.cloudToGround ? 1.0f : 0.0f});
         d.miClouds->setParameter("timeSec", t);
         d.miClouds->setParameter("globalCover", std::clamp(cloudCover * 0.6f, 0.0f, 1.0f));
     }
@@ -922,6 +1100,10 @@ void ContinentalScene::update(const ContinentalView& v, Camera& camera, const Su
     d.st.leafCards = d.leavesPlaced;
     d.st.grassBlades = d.bladesPlaced;
     d.st.debris = d.particleCount;
+    d.st.rocks = d.rocksPlaced;
+    d.st.lightning = d.flash.intensity;
+    d.st.lightningRatePerMin = d.flash.ratePerMin;
+    d.st.lightningCloudToGround = d.flash.cloudToGround && d.flash.intensity > 0.02;
 }
 
 } // namespace girassol::gfx

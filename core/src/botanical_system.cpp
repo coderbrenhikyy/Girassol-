@@ -262,4 +262,70 @@ WindLoad windOnTrunk(double v, double H, double r, double area, const WoodProper
     return o;
 }
 
+RockModel generateBoulder(std::uint32_t seed, int subdivisions, int fractureCuts) {
+    std::uint64_t st = 0x9E3779B97F4A7C15ULL * (seed + 1u);
+    auto rnd = [&st]() { st += 0x9E3779B97F4A7C15ULL; std::uint64_t z = st; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL; z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL; z ^= z >> 31; return static_cast<float>((z >> 40) * (1.0 / 16777216.0)); };
+    // icosaedro
+    const float t = (1.0f + std::sqrt(5.0f)) * 0.5f;
+    std::vector<V3> P = {{-1, t, 0}, {1, t, 0}, {-1, -t, 0}, {1, -t, 0}, {0, -1, t}, {0, 1, t}, {0, -1, -t}, {0, 1, -t}, {t, 0, -1}, {t, 0, 1}, {-t, 0, -1}, {-t, 0, 1}};
+    std::vector<std::uint32_t> F = {0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8,
+                                    3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1};
+    auto nrm = [](V3 a) { const float l = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); return V3{a.x / l, a.y / l, a.z / l}; };
+    for (auto& p : P) p = nrm(p);
+    for (int s = 0; s < std::clamp(subdivisions, 0, 4); ++s) {
+        std::vector<std::uint32_t> G; G.reserve(F.size() * 4);
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> mid;
+        auto midpoint = [&](std::uint32_t a, std::uint32_t b) {
+            const std::uint64_t key = a < b ? (static_cast<std::uint64_t>(a) << 32 | b) : (static_cast<std::uint64_t>(b) << 32 | a);
+            for (const auto& m : mid) if (m.first == key) return m.second;
+            P.push_back(nrm(V3{(P[a].x + P[b].x) * 0.5f, (P[a].y + P[b].y) * 0.5f, (P[a].z + P[b].z) * 0.5f}));
+            mid.push_back({key, static_cast<std::uint32_t>(P.size() - 1)});
+            return static_cast<std::uint32_t>(P.size() - 1);
+        };
+        for (std::size_t i = 0; i < F.size(); i += 3) {
+            const std::uint32_t a = F[i], b = F[i + 1], c = F[i + 2];
+            const std::uint32_t ab = midpoint(a, b), bc = midpoint(b, c), ca = midpoint(c, a);
+            G.insert(G.end(), {a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca});
+        }
+        F.swap(G);
+    }
+    RockModel R;
+    // relevo leve (3 harmônicas aleatórias) antes dos cortes
+    float ph[6]; for (float& v : ph) v = rnd() * 6.2831853f;
+    for (auto& p : P) {
+        const float bump = 1.0f + 0.07f * std::sin(p.x * 3.1f + ph[0]) * std::cos(p.z * 2.7f + ph[1]) + 0.04f * std::sin(p.y * 5.3f + ph[2] + p.x * 4.1f);
+        p = V3{p.x * bump, p.y * bump, p.z * bump};
+    }
+    // planos de fratura: projeta sobre o plano todo vértice além dele → faces planas e arestas vivas
+    for (int k = 0; k < fractureCuts; ++k) {
+        const float u = rnd() * 2.0f - 1.0f, th = rnd() * 6.2831853f, sq = std::sqrt(std::max(0.0f, 1.0f - u * u));
+        const V3 n{sq * std::cos(th), u, sq * std::sin(th)};
+        const float d = 0.55f + 0.3f * rnd();
+        for (auto& p : P) { const float e = p.x * n.x + p.y * n.y + p.z * n.z - d; if (e > 0) p = V3{p.x - e * n.x, p.y - e * n.y, p.z - e * n.z}; }
+        R.cutNormals.push_back(n); R.cutOffsets.push_back(d);
+    }
+    // base achatada (enterrada ~15 %) e razões de eixo de Zingg (a ≥ b ≥ c)
+    const float bAxis = 0.65f + 0.3f * rnd(), cAxis = 0.45f + 0.25f * rnd();
+    for (auto& p : P) { p.y = std::max(p.y, -0.6f); p = V3{p.x, p.y * cAxis, p.z * bAxis}; }
+    // malha facetada: vértices por face com normal da face (arestas vivas)
+    float rmax = 0;
+    for (std::size_t i = 0; i < F.size(); i += 3) {
+        const V3 a = P[F[i]], b = P[F[i + 1]], c = P[F[i + 2]];
+        const V3 e1{b.x - a.x, b.y - a.y, b.z - a.z}, e2{c.x - a.x, c.y - a.y, c.z - a.z};
+        V3 n{e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x};
+        const float l = std::sqrt(n.x * n.x + n.y * n.y + n.z * n.z);
+        if (l < 1e-9f) n = V3{0, 1, 0}; else n = V3{n.x / l, n.y / l, n.z / l};
+        for (const V3& q : {a, b, c}) {
+            Vertex v; v.pos = q; v.normal = n; v.u = q.x; v.v = q.z;
+            const float moss = std::clamp((n.y - 0.55f) * 2.2f, 0.0f, 1.0f);
+            v.r = v.g = v.b = 0.9f + 0.1f * rnd(); v.sway = moss;   // canal alfa = musgo (o shader não balança rochas)
+            R.vertices.push_back(v);
+            R.indices.push_back(static_cast<std::uint32_t>(R.vertices.size() - 1));
+            rmax = std::max(rmax, std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z));
+        }
+    }
+    R.radius = rmax;
+    return R;
+}
+
 } // namespace girassol::bot

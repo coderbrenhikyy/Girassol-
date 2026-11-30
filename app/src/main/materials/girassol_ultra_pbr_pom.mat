@@ -4,6 +4,10 @@
 // desgaste e solo molhado. Coordenadas de textura = mundo módulo 512 m (sem perda de precisão a 1.450 km).
 //   mode 0 = terreno (UV0 = x,y mod 512; COLOR = bioma/10, musgo, UV, desgaste; CUSTOM0 = elevação, declive/90, umidade)
 //   mode 1 = casca de árvore instanciada (UV0 cilíndrico; COLOR = cor da casca + balanço no alfa)
+//   mode 2 = rochas/matacões instanciados (mesma tabela de instâncias; textura de rocha em projeção triplanar)
+// Penhascos (> ~32°) usam projeção TRIPLANAR (eixo vertical = altitude absoluta = posição RTE + camAlt), sem esticar a
+// textura nos paredões. Faixa de margem molhada com espraiamento animado (CUSTOM0.w = altura acima da linha d'água) e
+// poças planas e espelhadas em terreno plano sob chuva, com anéis de gotas.
 material {
     name : GirassolUltraPbrPom,
     shadingModel : lit,
@@ -22,9 +26,13 @@ material {
         { type : float, name : timeSec },
         { type : float3, name : wind },
         { type : float4, name : vortex },
-        { type : float, name : vortexStrength }
+        { type : float, name : vortexStrength },
+        { type : float, name : camAlt }
     ],
-    variables : [ custom ],
+    variables : [ { name : custom, precision : high } ],
+    specularAntiAliasing : true,
+    specularAntiAliasingVariance : 0.15,
+    specularAntiAliasingThreshold : 0.2,
     quality : high
 }
 
@@ -40,7 +48,8 @@ vertex {
             vec3 q = p.xyz * a.w;
             q = vec3(b.x * q.x - b.y * q.z, q.y, b.y * q.x + b.x * q.z);
             // flexão de Euler–Bernoulli aproximada: deslocamento ∝ (altura)² na direção do vento
-            float sway = mesh_color.a;
+            bool boulder = materialParams.mode > 1.5;
+            float sway = boulder ? 0.0 : mesh_color.a;   // matacões não balançam (alfa = musgo)
             vec3 w = materialParams.wind * b.z;
             q.xz += w.xz * sway * sway * (1.0 + 0.15 * sin(materialParams.timeSec * 1.7 + a.x * 0.37));
             // vórtice (tornado): torção em torno do eixo
@@ -52,6 +61,9 @@ vertex {
             material.worldPosition = getWorldFromModelMatrix() * p;
             vec3 n = material.worldNormal;
             material.worldNormal = vec3(b.x * n.x - b.y * n.z, n.y, b.y * n.x + b.x * n.z);
+            // matacões: coordenadas do quadro de instâncias (origem múltipla de 64 m = período das texturas) para a
+            // projeção triplanar alinhada ao mundo: (leste, norte, cima) + matiz da instância
+            if (boulder) material.custom = vec4(p.x, -p.z, p.y, b.w);
         }
     }
 }
@@ -78,56 +90,114 @@ fragment {
         return mix(uv, prev, clamp(w, 0.0, 1.0));
     }
 
+    vec2 raindropRipples(vec2 xz, float t) {
+        vec2 g = xz * 6.0; vec2 cell = floor(g); vec2 f = fract(g) - 0.5;
+        float h = hash12(cell); float phase = fract(t * 1.45 + h); float r = length(f);
+        float ring = sin((r - phase * 0.45) * 48.0) * exp(-r * 8.5) * (1.0 - phase);
+        return normalize(f + 1e-4) * ring * 0.35;
+    }
+
+    // normal geométrica segura: em triângulos degenerados (cantos das saias do CDLOD) as derivadas zeram e o normalize
+    // daria NaN — um único pixel NaN contaminaria o histórico do SSR (reflexo do quadro anterior) para sempre
+    vec3 safeGeomNormal() {
+        vec3 g = getWorldGeometricNormalVector();
+        return (dot(g, g) > 1e-4 && !any(isnan(g))) ? g : getWorldNormalVector();
+    }
+    // projeção triplanar (pesos pela normal geométrica ^4): x → (norte, alt), z → (leste, alt), y → (leste, norte)
+    void triplanar(vec2 en, float alt, vec3 gn, float scale, out vec4 a, out vec4 d) {
+        vec3 bw = gn * gn; bw *= bw; bw /= max(dot(bw, vec3(1.0)), 1e-4);
+        vec2 px = vec2(en.y, alt) * scale, pz = vec2(en.x, alt) * scale, py = en * scale;
+        a = texture(materialParams_rockAlbedo, px) * bw.x + texture(materialParams_rockAlbedo, py) * bw.y + texture(materialParams_rockAlbedo, pz) * bw.z;
+        d = texture(materialParams_rockDetail, px) * bw.x + texture(materialParams_rockDetail, py) * bw.y + texture(materialParams_rockDetail, pz) * bw.z;
+    }
+
     void material(inout MaterialInputs material) {
         vec4 c = getColor();
         vec2 uv = getUV0();
         vec3 v = getWorldViewVector();
         mat3 tbn = getWorldTangentFrame();
         vec3 vT = normalize(vec3(dot(v, tbn[0]), dot(v, tbn[1]), dot(v, tbn[2])));
-        float dist = length(getWorldPosition() - getWorldCameraPosition());
+        vec3 wp = getWorldPosition();
+        float dist = length(wp - getWorldCameraPosition());
         int steps = int(float(materialParams.pomSteps) * clamp(1.0 - dist / 60.0, 0.0, 1.0));
-        bool bark = materialParams.mode > 0.5;
+        bool bark = materialParams.mode > 0.5 && materialParams.mode < 1.5;
+        bool boulder = materialParams.mode > 1.5;
+        float alt = mod(wp.y + materialParams.camAlt, 512.0);   // 512 m: múltiplo inteiro do período das texturas
+        vec4 cu = variable_custom;
+        float slope = cu.y * 90.0;
+        float hw = cu.w;
         vec4 a, d;
         vec2 tuv;
+        float cliff = 0.0, puddle = 0.0, shoreWet = 0.0;
+        float n = vnoise(uv * 0.05) * 0.6 + vnoise(uv * 0.4) * 0.4;
         if (bark) {
-            tuv = uv * vec2(1.0, 1.0);
+            tuv = uv;
             if (steps > 0) tuv = parallax(materialParams_barkAlbedo, tuv, vT, steps, 0.035);
             a = texture(materialParams_barkAlbedo, tuv); d = texture(materialParams_barkDetail, tuv);
+        } else if (boulder) {
+            // matacões: posição absoluta horizontal mod 512 vem da tabela de instâncias (UV0 = leste/norte locais)
+            triplanar(cu.xy, cu.z, safeGeomNormal(), 0.5, a, d);
         } else {
-            tuv = uv * 1.0;   // 1 repetição por metro (512 por bloco de 512 m: emenda perfeita)
+            tuv = uv;   // 1 repetição por metro (512 por bloco de 512 m: emenda perfeita)
             if (steps > 0) tuv = parallax(materialParams_rockAlbedo, tuv, vT, steps, 0.05);
             a = texture(materialParams_rockAlbedo, tuv); d = texture(materialParams_rockDetail, tuv);
             vec4 far = texture(materialParams_rockAlbedo, uv * 0.0625);   // 16 m: quebra a repetição de longe
             a.rgb = mix(a.rgb, far.rgb, clamp(dist / 400.0, 0.0, 0.6));
+            // penhascos: troca a projeção planar (que estica na vertical) pela triplanar em blocos de 4 m
+            cliff = smoothstep(30.0, 44.0, slope) * clamp(1.0 - dist / 1500.0, 0.0, 1.0);
+            if (cliff > 0.01) {
+                vec4 ta, td;
+                triplanar(uv, alt, safeGeomNormal(), 0.25, ta, td);
+                a = mix(a, ta, cliff); d = mix(d, td, cliff);
+            }
+            // margem: faixa molhada acima da linha d'água com espraiamento (swash) animado e borda irregular
+            float swash = 0.15 + 0.45 * (0.5 + 0.5 * sin(materialParams.timeSec * 0.55 + uv.x * 0.031 + uv.y * 0.017));
+            shoreWet = (1.0 - smoothstep(swash, swash + 0.7 + 0.9 * n, hw)) * (1.0 - cliff);
+            // poças: chão plano + depressões do relevo da textura + ruído macro, sob chuva ou na margem
+            float flatG = 1.0 - smoothstep(2.5, 7.0, slope);
+            float pn = vnoise(uv * 0.21) * 0.7 + (1.0 - a.a) * 0.3;
+            float rainP = smoothstep(0.3, 0.85, materialParams.wetness) * smoothstep(0.60, 0.74, pn);
+            float shoreP = shoreWet * smoothstep(0.52, 0.66, pn) * step(0.05, hw);
+            puddle = flatG * max(rainP, shoreP) * step(-0.05, hw);
         }
         float microFade = clamp(1.0 - dist / 250.0, 0.0, 1.0);
-        vec2 nxy = (d.rg - 0.5) * 2.0 * microFade;
+        vec2 nxy = (d.rg - 0.5) * 2.0 * microFade * (1.0 - puddle * 0.92);
+        if (puddle > 0.05 && materialParams.wetness > 0.05 && dist < 60.0)
+            nxy += raindropRipples(uv, materialParams.timeSec) * puddle * clamp(materialParams.wetness * 1.5, 0.0, 1.0);
         material.normal = normalize(vec3(nxy, 1.0));
         prepareMaterial(material);
 
         vec3 col; float rough = d.a; float ao = d.b;
         if (bark) {
             col = c.rgb * (0.55 + 0.9 * a.r);
+        } else if (boulder) {
+            // matiz por instância: granito claro → andesito → basalto escuro (cu.w)
+            vec3 tint = mix(vec3(1.05, 1.0, 0.94), vec3(0.42, 0.40, 0.40), cu.w);
+            col = a.rgb * 1.15 * tint * c.rgb;
+            float mossTop = smoothstep(0.55, 0.95, getWorldNormalVector().y) * c.a;
+            col = mix(col, vec3(0.08, 0.15, 0.05), mossTop * 0.7);
+            col *= mix(1.0, 0.55, materialParams.wetness);
+            rough = mix(rough, 0.3, materialParams.wetness);
         } else {
             int biome = int(c.r * 10.0 + 0.5);
-            vec4 cu = variable_custom;
-            float elev = cu.x, slope = cu.y * 90.0, wet = max(cu.z, materialParams.wetness);
+            float elev = cu.x, wet = max(max(cu.z, materialParams.wetness), shoreWet);
             float moss = c.g, uvb = c.b, wear = c.a;
-            float n = vnoise(uv * 0.05) * 0.6 + vnoise(uv * 0.4) * 0.4;
             vec3 grass = mix(vec3(0.10, 0.20, 0.05), vec3(0.24, 0.30, 0.09), n);
             vec3 soil = vec3(0.30, 0.23, 0.16) * (0.75 + 0.5 * a.r);
             vec3 sand = vec3(0.70, 0.62, 0.47) * (0.85 + 0.3 * a.r);
             vec3 rock = a.rgb * 1.2;
-            // estratificação geológica nos paredões (faixas pela elevação)
-            float strata = 0.85 + 0.15 * sin(elev * 0.11 + vnoise(uv * 0.02) * 6.0);
+            // estratificação geológica nos paredões (faixas pela altitude absoluta: precisa, sem quantização half)
+            float strata = 0.85 + 0.15 * sin((wp.y + materialParams.camAlt) * 0.11 + vnoise(uv * 0.02) * 6.0);
             vec3 basalt = vec3(0.11, 0.10, 0.10) * (0.8 + 0.6 * a.r);
             if (biome <= 3) col = mix(sand * 0.9, vec3(0.32, 0.30, 0.26) * (0.7 + 0.5 * a.r), smoothstep(-2.0, -30.0, elev));   // fundo: areia/seixos no raso, lodo e rocha no fundo
             else if (biome == 4) col = sand;                             // praia
             else if (biome == 8) col = mix(basalt, soil * 0.6, 0.25);    // vulcânico
             else if (biome == 7) col = mix(grass * 0.8, rock * strata, smoothstep(1700.0, 2300.0, elev));
             else col = mix(grass, soil, 0.35 * (1.0 - n));
-            float rockMask = smoothstep(32.0, 42.0, slope);              // paredões e tálus acima de ~38°
+            float rockMask = max(smoothstep(32.0, 42.0, slope), cliff);  // paredões e tálus acima de ~38°
             col = mix(col, rock * strata, rockMask);
+            // margem molhada: grama dá lugar a lama/seixos escuros perto da água
+            col = mix(col, mix(soil * 0.7, sand * 0.75, step(3.5, float(biome)) * step(float(biome), 4.5)), shoreWet * (1.0 - rockMask) * 0.6);
             col = mix(col, soil * 0.8, wear * 0.8);                      // trilhas e cicatrizes
             col = mix(col, vec3(0.08, 0.16, 0.05), moss * (1.0 - rockMask * 0.5));
             col = mix(col, vec3(dot(col, vec3(0.333)) * 1.15), uvb * 0.35);   // fotodegradação
@@ -136,9 +206,14 @@ fragment {
             col *= mix(1.0, 0.6, wet * (1.0 - snow));
             rough = mix(rough, 0.35, wet * (1.0 - snow));
             rough = mix(rough, 0.55, snow);
+            // poça: lâmina d'água turva e brilhante (o IBL do céu e os relâmpagos refletem nela)
+            puddle *= 1.0 - snow;
+            col = mix(col, col * vec3(0.45, 0.42, 0.38), puddle);
+            rough = mix(rough, 0.08, puddle);   // lâmina d'água com micro-ondulação: ≥ 0,08 (abaixo disso o reflexo do sol satura o fp16 → Inf no bloom)
         }
-        material.baseColor = vec4(col, 1.0);
-        material.roughness = clamp(rough, 0.05, 1.0);
+        if (any(isnan(col)) || isnan(rough) || isnan(ao)) { col = vec3(0.2); rough = 0.8; ao = 1.0; }
+        material.baseColor = vec4(clamp(col, vec3(0.0), vec3(1.0)), 1.0);
+        material.roughness = clamp(rough, 0.08, 1.0);
         material.ambientOcclusion = ao;
         material.metallic = 0.0;
     }

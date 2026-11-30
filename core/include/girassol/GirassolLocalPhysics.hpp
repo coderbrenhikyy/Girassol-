@@ -5,12 +5,15 @@
 //     células, velocidade, capacidade de transporte C = K_c·sen(α)·|v|, erosão/deposição, transporte conservativo do
 //     sedimento (acompanha o volume de água que sai pelos dutos) e evaporação;
 //   • deslizamento de encostas (erosão térmica) acima do ângulo de repouso de 34°;
+//   • erosão por gotas (partículas lagrangianas com inércia, capacidade ∝ velocidade × água × declive e pincel de
+//     erosão radial): cava ravinas e sulcos nas encostas e deposita leques aluviais nos vales e margens de lagos;
 //   • desgaste mecânico por passos/rodas/tornados (sulcos com bermas de lama, massa conservada);
 //   • fotodegradação por radiação UV ao longo dos dias e crescimento de musgo onde é úmido e sombreado.
 // As alterações de relevo (delta) são somadas à geografia procedural no renderizador.
 #pragma once
 #include "girassol/GirassolJapanWorldScale.hpp"
 
+#include <cstdint>
 #include <vector>
 
 namespace girassol::phys {
@@ -33,6 +36,17 @@ struct ErosionParams {
     int maxSubsteps = 16;          // orçamento por chamada (tempo real no celular)
 };
 
+struct DropletParams {
+    double inertia = 0.08;         // fração da direção anterior mantida
+    double capacity = 6.0;         // K: capacidade = K · v · água · max(−Δh/Δs, mínimo)
+    double minSlope = 0.01;
+    double erodeRate = 0.3, depositRate = 0.3;
+    double evaporate = 0.015;      // fração da água perdida por passo
+    int maxSteps = 64;
+    int brushRadius = 2;           // células (pincel de erosão ~15 m)
+};
+struct DropletStats { double eroded = 0, deposited = 0; int droplets = 0; };   // volumes [m³]
+
 class LocalPhysics {
 public:
     LocalPhysics(const japan::JapanWorld& w, double centerX, double centerY, bool closedBoundary = true);
@@ -44,6 +58,9 @@ public:
     /// Move a janela para manter a câmera perto do centro (desloca em células inteiras e amostra só as faixas novas).
     void recenter(double cameraX, double cameraY);
 
+    /// Erosão por `count` gotas de chuva soltas em pontos sorteados da janela (massa conservada: o sedimento que resta
+    /// numa gota que para é depositado onde ela parou; a que sai pela borda aberta leva seu sedimento).
+    DropletStats dropletErosion(int count, std::uint64_t seed, const DropletParams& p = {});
     void applyWear(double x, double y, double radiusM, double depthM);                         // sulco + bermas
     void applyScar(const std::vector<japan::D3>& track, double halfWidthM, double depthM);      // cicatriz de tornado
 

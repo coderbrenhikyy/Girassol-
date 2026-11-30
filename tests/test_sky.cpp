@@ -109,6 +109,8 @@ TEST(perfis_4_8_12_gb_conforme_especificacao) {
     const ContinentalTier a = continentalTierForRam(4.0), b = continentalTierForRam(8.0), c = continentalTierForRam(16.0);
     CHECK(a.instanceBudget == 65000 && a.volumetricSteps == 28 && a.pomSteps == 6 && a.shadowMapSize == 1024 && a.shadowCascades == 2 && !a.ssr);
     CHECK(std::fabs(a.dynResMin - 0.60f) < 1e-6f && std::fabs(a.dynResMax - 0.85f) < 1e-6f);
+    // aquecido: o SSR desliga (resolução dinâmica e SSR são exclusivos no backend)
+    CHECK(!continentalTierForRam(8.0, true).ssr && continentalTierForRam(8.0, false).ssr);
     CHECK(b.instanceBudget == 260000 && b.volumetricSteps == 56 && b.pomSteps == 16 && b.shadowMapSize == 2048 && b.shadowCascades == 3 && b.ssr && b.gtao);
     CHECK(c.instanceBudget == 850000 && c.volumetricSteps == 96 && c.pomSteps == 32 && c.shadowMapSize == 4096 && c.shadowCascades == 4 && c.contactShadows);
     CHECK(a.maxNodes < b.maxNodes && b.maxNodes < c.maxNodes);

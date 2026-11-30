@@ -390,7 +390,8 @@ private fun LazyListScope.continentalSection(hub: HubState, vm: WorldViewModel) 
             else {
                 Line("${c.bioma} · (${f(c.xKm, 1)}, ${f(c.yKm, 1)}) km · altitude ${f(c.altM, 0)} m · solo ${f(c.soloM, 0)} m")
                 Line("${f(c.t2, 1)} °C · CAPE ${f(c.cape, 0)} J/kg · SRH ${f(c.srh, 0)} m²/s² · chuva ${f(c.chuva, 1)} mm/h · nuvens ${f(100 * c.nuvens, 0)}%", Oled.Muted)
-                Line("Perfil ${c.perfil}${if (hub.gpuRenderer.isNotEmpty()) " · ${hub.gpuRenderer.take(40)}" else ""} · ${c.nos} nós (${c.triangulos / 1000} mil triângulos) · ${c.arvores} árvores · ${c.folhas / 1000} mil folhas · ${c.grama / 1000} mil lâminas de grama", Oled.Muted)
+                if (c.raiosPorMin > 0.05) Line("⚡ Relâmpagos: ${f(c.raiosPorMin, 1)} por minuto nas tempestades ao alcance da vista", Oled.Muted)
+                Line("Perfil ${c.perfil}${if (hub.gpuRenderer.isNotEmpty()) " · ${hub.gpuRenderer.take(40)}" else ""} · ${c.nos} nós (${c.triangulos / 1000} mil triângulos) · ${c.arvores} árvores · ${c.folhas / 1000} mil folhas · ${c.grama / 1000} mil lâminas de grama · ${c.rochas} rochas", Oled.Muted)
             }
         }
     }

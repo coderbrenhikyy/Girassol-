@@ -63,4 +63,16 @@ struct WindLoad { double force = 0, deflection = 0, bendAngleRad = 0, stressPa =
 /// Carga do vento sobre a copa (área frontal), aplicada a 2/3 da altura; σ = M c / I compara com o módulo de ruptura.
 [[nodiscard]] WindLoad windOnTrunk(double windMs, double heightM, double trunkRadiusM, double crownAreaM2, const WoodProperties& w = {}) noexcept;
 
+// ───── Rochas/matacões (margens, tálus e campos de lava): icosaedro subdividido cortado por planos de fratura
+// (faces planas e arestas vivas, não um elipsoide), com relevo multifractal leve, base achatada enterrada no solo e
+// razões de eixo de seixos reais (Zingg). Malha fechada (cada aresta pertence a exatamente 2 triângulos).
+struct RockModel {
+    std::vector<Vertex> vertices;               // normal por face (sombreamento facetado); cor.a = musgo no topo
+    std::vector<std::uint32_t> indices;
+    std::vector<V3> cutNormals;                 // normais dos planos de fratura aplicados
+    std::vector<float> cutOffsets;
+    float radius = 1.0f;                        // raio envolvente
+};
+[[nodiscard]] RockModel generateBoulder(std::uint32_t seed, int subdivisions = 2, int fractureCuts = 7);
+
 } // namespace girassol::bot

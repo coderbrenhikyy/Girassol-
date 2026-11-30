@@ -1,0 +1,27 @@
+// Projeto Girassol — girassol_lightning.mat
+// Canal do relâmpago nuvem-solo: fita emissiva aditiva voltada para a câmera (gerada na CPU a cada descarga de retorno,
+// em ziguezague com ramos). Por ser geometria na distância real, recebe a névoa/perspectiva aérea da cena e o teste de
+// profundidade contra o relevo. COLOR.a = brilho relativo ao longo do canal (núcleo → borda da fita).
+material {
+    name : GirassolLightning,
+    shadingModel : unlit,
+    blending : add,
+    depthWrite : false,
+    doubleSided : true,
+    requires : [ color ],
+    parameters : [
+        { type : float, name : intensity }
+    ]
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec4 c = getColor();
+        // perfil transversal do canal: núcleo branco-azulado e halo (c.a = 1 no eixo, 0 na borda da fita)
+        float core = c.a * c.a;
+        // um canal de retorno é muito mais brilhante que o céu (satura a câmera); a névoa real atenua com a distância
+        vec3 col = mix(vec3(0.55, 0.62, 1.0), vec3(1.0), core) * (core * 150.0 + c.a * 20.0) * materialParams.intensity;
+        material.baseColor = vec4(col, 0.0);
+    }
+}

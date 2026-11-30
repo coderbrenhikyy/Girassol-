@@ -226,6 +226,19 @@ double JapanWorld::elevation(double x, double y, double minF) const noexcept {
         const double hm = 3350.0 * mm * std::pow(std::max(R, 0.0), 1.45) * (0.65 + 0.35 * fbm(x, y, 420e3, 2, 0.0, 43));
         const double plain = 4.0 + 170.0 * interior * (0.5 + 0.5 * fbm(x, y, 60e3, 4, minF, 44));
         h = base + std::max(hills + hm, 0.0) * (1.0 - corridor) + plain * corridor * 0.6 + hills * corridor * 0.25;
+        // relevo alpino: cristas e vales glaciais (7 km e 1,8 km) e bandas de paredões em estratos resistentes (degraus
+        // de 70 m com espelho íngreme) — encostas típicas de 25–35° e paredões > 45° acima de ~900 m
+        const double alp = mm * smoothstep(250.0, 1100.0, h);
+        if (alp > 1e-3) {
+            const double d1 = ridged(x, y, 7000.0, 6, minF, 47), d2 = ridged(x, y, 1800.0, 5, minF, 48);
+            h += alp * (900.0 * (d1 - 0.35) + 220.0 * (d2 - 0.35));
+            // estratos mergulham e ondulam (deformação por ruído de 2,5 km e 600 m): bandas irregulares, não terraços
+            const double warp = 45.0 * fbm(x, y, 2500.0, 3, minF, 49) + 15.0 * fbm(x, y, 600.0, 2, minF, 50) + 0.004 * (x - y);
+            const double stepM = 70.0, q = (h + warp) / stepM, fq = q - std::floor(q);
+            const double terr = (std::floor(q) + smoothstep(0.50, 0.90, fq)) * stepM - warp;
+            const double band = smoothstep(0.1, 0.6, 0.5 + 0.5 * fbm(x, y, 4000.0, 2, minF, 52));   // nem toda encosta tem estratos
+            h += (terr - h) * 0.45 * alp * band * smoothstep(800.0, 1300.0, h);
+        }
         h += 2.0 * fbm(x, y, 60.0, 7, minF, 45) * coast;              // micro-relevo (até ~0,5 m)
         h = std::min(h, 3600.0);
         // vulcão principal (Fuji): cone côncavo com cratera; borda = 3.776 m (máximo global)
@@ -236,12 +249,18 @@ double JapanWorld::elevation(double x, double y, double minF) const noexcept {
             h = std::max(h, std::min(cone, kPeakM));
         }
     }
-    // lagos: fundo parabólico e borda sempre acima da superfície (sem água "flutuando")
+    // lagos: fundo parabólico; fora da linha d'água, margem natural escavada no terreno (praia de 3° com 40–120 m e
+    // barranco de ~12° até reencontrar o relevo) — sem paredão — e piso mínimo de contenção (sem água "flutuando")
     for (const auto& L : lakes_) {
         if (L.surface < -1e8) continue;
         const double r = hypot2(x - L.x, y - L.y);
-        if (r < L.radius) h = std::min(h, L.surface - L.depth * (1.0 - (r / L.radius) * (r / L.radius)));
-        else if (r < 1.3 * L.radius) h = std::max(h, L.surface + 3.0 * (r - L.radius) / (0.3 * L.radius));
+        if (r < L.radius) { h = std::min(h, L.surface - L.depth * (1.0 - (r / L.radius) * (r / L.radius))); continue; }
+        const double dr = r - L.radius;
+        if (dr > 3000.0) continue;
+        const double beach = 40.0 + 80.0 * (0.5 + 0.5 * fbm(x, y, 900.0, 3, std::max(minF, 50.0), 61));
+        const double bank = L.surface + 0.05 * dr + 0.21 * std::max(0.0, dr - beach);
+        const double floor = L.surface + 0.03 * dr;   // sempre abaixo de `bank`: a água nunca transborda
+        h = std::max(std::min(h, bank), floor);
     }
     return h;
 }

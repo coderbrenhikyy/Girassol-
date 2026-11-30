@@ -206,7 +206,10 @@ ContinentalTier continentalTierForRam(double ramGb, bool throttled) {
         t.shadowMapSize = 4096; t.shadowCascades = 4; t.ssr = true; t.gtao = true; t.contactShadows = true; t.dynResMin = 0.95f; t.dynResMax = 1.0f;
         t.treeNear = 250.0f; t.treeFar = 1200.0f; t.grassRadius = 140.0f; t.bladesPerPatch = 420;
     }
-    if (throttled) { t.dynResMin *= 0.85f; t.volumetricSteps = t.volumetricSteps * 2 / 3; t.instanceBudget = t.instanceBudget * 2 / 3; }
+    // SSR e resolução dinâmica são exclusivos (no Filament 1.81 o SSR reprojeta o histórico com a escala errada quando ela
+    // muda: reflexos de outras partes da tela no chão molhado). Sem aquecimento os perfis 8/12 GB usam SSR em resolução
+    // cheia; aquecido (throttled), o SSR desliga e a resolução dinâmica na faixa do perfil assume.
+    if (throttled) { t.dynResMin *= 0.85f; t.volumetricSteps = t.volumetricSteps * 2 / 3; t.instanceBudget = t.instanceBudget * 2 / 3; t.ssr = false; }
     return t;
 }
 } // namespace girassol::gfx

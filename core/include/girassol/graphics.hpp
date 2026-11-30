@@ -138,7 +138,13 @@ struct FrameData {
 };
 
 /// Estatísticas do último quadro continental (testes e painel Gráficos).
-struct ContinentalStats { int nodes = 0, nodesPending = 0, waterNodes = 0; long long triangles = 0; long long leaves = 0, leafCards = 0; long long grassBlades = 0; int trees = 0; int debris = 0; double nearestWaterDepth = -1; };
+struct ContinentalStats {
+    int nodes = 0, nodesPending = 0, waterNodes = 0; long long triangles = 0; long long leaves = 0, leafCards = 0; long long grassBlades = 0;
+    int trees = 0; int debris = 0; double nearestWaterDepth = -1;
+    int rocks = 0;                                       // matacões instanciados (margens, tálus, lava)
+    double lightning = 0, lightningRatePerMin = 0;       // brilho do relâmpago no quadro e taxa das tempestades visíveis
+    bool lightningCloudToGround = false;
+};
 
 /// Modelo de céu procedural (RGB linear relativo: 1.0 ≈ céu azul claro de meio-dia) — compartilhado por Filament
 /// (skybox/IBL), testes e ferramentas. Sem dependências além da libm.

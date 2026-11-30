@@ -97,12 +97,15 @@ public:
     /// Posição, bioma, clima sob a câmera, eventos ativos/histórico, estatísticas de render e perfil de hardware (JSON).
     [[nodiscard]] std::string continentalJson();
     /// Câmera do mundo continental em double (testes/ferramentas).
+    /// Ferramentas/testes: fixa o relógio de animação do mundo continental (ondas, vento, relâmpagos). t < 0 libera.
+    void setContinentalAnimTime(double t) noexcept { contAnimFreeze_ = t; if (t >= 0) contAnim_ = t; }
     void setContinentalCamera(double x, double y, double z, double yaw, double pitch);
     /// GL_RENDERER do aparelho (ajusta o perfil 4/8/12 GB: GPUs de entrada não recebem o perfil alto só pela RAM).
     void setGpuRenderer(const std::string& renderer);
     /// Avança a meteorologia de mesoescala sem avançar o mundo (testes).
     void stepWeather(double hours);
     [[nodiscard]] meso::MesoscaleWeather* weatherUnsafe() { return meso_.get(); }
+    [[nodiscard]] const japan::JapanWorld* continentalWorld() const noexcept { return japan_.get(); }
     [[nodiscard]] gfx::ContinentalStats continentalStats();
     void setGraphicsCamera(float yaw, float pitch, float distance) { std::lock_guard lk(mu_); gfxYaw_ = yaw; gfxPitch_ = std::clamp(pitch, 0.05f, 1.5f); gfxDistance_ = std::max(2.0f, distance); }
     void orbitGraphicsCamera(float yawDelta, float pitchDelta, float zoomDelta);
@@ -140,9 +143,10 @@ private:
     gfx::ContinentalView cont_;
     bool contEnabled_ = true;
     std::chrono::steady_clock::time_point contLast_{};
-    double contAnim_ = 0;
+    double contAnim_ = 0, contAnimFreeze_ = -1;
     std::string gpuRenderer_;
     std::unordered_map<std::uint32_t, std::size_t> scarProgress_;
+    std::uint64_t dropletSeed_ = 0;
     float gfxYaw_ = 0.72f;
     float gfxPitch_ = 0.62f;
     float gfxDistance_ = 64.0f;

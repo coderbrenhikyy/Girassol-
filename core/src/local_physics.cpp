@@ -221,4 +221,76 @@ double LocalPhysics::maxSlopeDeg() const noexcept {
 double LocalPhysics::soilVolume() const noexcept { double s = 0; for (std::size_t q = 0; q < kCells; ++q) s += b_[q] + s_[q]; return s * kDx * kDx; }
 double LocalPhysics::waterVolume() const noexcept { double s = 0; for (double d : d_) s += d; return s * kDx * kDx; }
 
+DropletStats LocalPhysics::dropletErosion(int count, std::uint64_t seed, const DropletParams& P) {
+    DropletStats st;
+    std::uint64_t z = seed * 0x9E3779B97F4A7C15ULL + 0x632BE59BD9B4E019ULL;
+    auto rnd = [&z]() { z += 0x9E3779B97F4A7C15ULL; std::uint64_t q = z; q = (q ^ (q >> 30)) * 0xBF58476D1CE4E5B9ULL; q = (q ^ (q >> 27)) * 0x94D049BB133111EBULL; q ^= q >> 31; return static_cast<double>(q >> 11) * (1.0 / 9007199254740992.0); };
+    // pincel radial normalizado (pesos somam 1)
+    std::vector<std::pair<int, int>> bo; std::vector<double> bw; double wsum = 0;
+    const int R = std::max(0, P.brushRadius);
+    for (int j = -R; j <= R; ++j) for (int i = -R; i <= R; ++i) {
+        const double r = std::hypot(i, j);
+        if (r <= R + 1e-9) { bo.push_back({i, j}); bw.push_back(std::max(0.0, R + 1.0 - r)); wsum += bw.back(); }
+    }
+    for (double& w : bw) w /= wsum;
+    // altura e gradiente bilinear (em células: h em metros, gradiente em m/m)
+    auto hg = [&](double px, double py, double& gx, double& gy) {
+        const int i = static_cast<int>(px), j = static_cast<int>(py);
+        const double fx = px - i, fy = py - j;
+        const double h00 = b_[at(i, j)], h10 = b_[at(i + 1, j)], h01 = b_[at(i, j + 1)], h11 = b_[at(i + 1, j + 1)];
+        gx = ((h10 - h00) * (1 - fy) + (h11 - h01) * fy) / kDx;
+        gy = ((h01 - h00) * (1 - fx) + (h11 - h10) * fx) / kDx;
+        return h00 * (1 - fx) * (1 - fy) + h10 * fx * (1 - fy) + h01 * (1 - fx) * fy + h11 * fx * fy;
+    };
+    const double lo = R + 1.0, hi = kN - R - 2.0;
+    auto deposit = [&](double px, double py, double vol) {   // volume [m³] nos 4 vizinhos (bilinear)
+        const int i = static_cast<int>(px), j = static_cast<int>(py);
+        const double fx = px - i, fy = py - j, dh = vol / (kDx * kDx);
+        b_[at(i, j)] += dh * (1 - fx) * (1 - fy); b_[at(i + 1, j)] += dh * fx * (1 - fy);
+        b_[at(i, j + 1)] += dh * (1 - fx) * fy; b_[at(i + 1, j + 1)] += dh * fx * fy;
+    };
+    for (int n = 0; n < count; ++n) {
+        double px = lo + rnd() * (hi - lo), py = lo + rnd() * (hi - lo);
+        double dx = 0, dy = 0, speed = 1.0, water = 1.0, sed = 0.0;   // sed em m³
+        ++st.droplets;
+        bool left = false;
+        for (int k = 0; k < P.maxSteps; ++k) {
+            double gx, gy;
+            const double h = hg(px, py, gx, gy);
+            dx = dx * P.inertia - gx * (1 - P.inertia); dy = dy * P.inertia - gy * (1 - P.inertia);
+            const double len = std::hypot(dx, dy);
+            if (len < 1e-12) break;
+            dx /= len; dy /= len;
+            const double nx = px + dx, ny = py + dy;   // passo de 1 célula
+            if (nx < lo || ny < lo || nx >= hi || ny >= hi) { left = true; break; }
+            double g2x, g2y;
+            const double dh = hg(nx, ny, g2x, g2y) - h;   // [m] em 1 célula
+            const double cap = std::max(-dh / kDx, P.minSlope) * speed * water * P.capacity * kDx * kDx * 0.04;   // [m³]
+            if (sed > cap || dh > 0) {
+                // subindo: preenche a depressão (até dh); descendo saturada: deposita o excesso
+                const double amt = dh > 0 ? std::min(dh * kDx * kDx, sed) : (sed - cap) * P.depositRate;
+                sed -= amt; deposit(px, py, amt); st.deposited += amt;
+            } else {
+                // erode pelo pincel, sem cavar mais que o desnível à frente (não cria poços)
+                const double want = std::min((cap - sed) * P.erodeRate, -dh * kDx * kDx);
+                const int ci = static_cast<int>(px), cj = static_cast<int>(py);
+                double got = 0;
+                for (std::size_t q = 0; q < bo.size(); ++q) {
+                    const std::size_t c = at(ci + bo[q].first, cj + bo[q].second);
+                    const double take = std::min(want * bw[q] / (kDx * kDx), std::max(0.0, b_[c] - (base_[c] - 50.0)));   // limite de 50 m abaixo do original
+                    b_[c] -= take; got += take * kDx * kDx;
+                }
+                sed += got; st.eroded += got;
+            }
+            speed = std::sqrt(std::max(0.0, speed * speed - dh * kGravity * 0.1));
+            water *= 1.0 - P.evaporate;
+            px = nx; py = ny;
+            if (water < 0.01) break;
+        }
+        if (!left && sed > 0) { deposit(px, py, sed); st.deposited += sed; }
+        else if (left && closed_ && sed > 0) { deposit(std::clamp(px, lo, hi - 1e-6), std::clamp(py, lo, hi - 1e-6), sed); st.deposited += sed; }
+    }
+    return st;
+}
+
 } // namespace girassol::phys

@@ -493,4 +493,75 @@ std::string MesoscaleWeather::json(int maxHistory) const {
     return o.str();
 }
 
+// ───────────────────────── Relâmpagos ─────────────────────────
+namespace {
+inline std::uint64_t mixLightning(std::uint64_t z) noexcept {
+    z += 0x9E3779B97F4A7C15ULL; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL; z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL; return z ^ (z >> 31);
+}
+inline double u01(std::uint64_t h) noexcept { return static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0); }
+constexpr double kBinS = 0.25;          // largura do intervalo de sorteio [s]
+constexpr double kStrokeDecayS = 0.035; // decaimento luminoso de cada descarga de retorno
+}
+
+double stormCloudTopKm(const SevereEvent& e) noexcept {
+    switch (e.type) {
+        case EventType::Tornado: return 14.0 + std::min(2.0, e.maxCape / 2500.0);    // supercélula: topo sobe com a CAPE
+        case EventType::Waterspout: return e.tornadic ? 10.0 : 7.0;                  // congestus (tromba de bom tempo) ou CB
+        case EventType::Hurricane: return 15.0;
+    }
+    return 10.0;
+}
+
+double stormLightningRate(const SevereEvent& e) noexcept {
+    const double H = stormCloudTopKm(e);
+    if (e.type == EventType::Hurricane) {
+        // células convectivas na parede do olho + bandas espirais (~1 por 25 km de raio externo)
+        const double cells = std::clamp(e.outerRadius / 25e3, 4.0, 20.0);
+        return 6.4e-4 * std::pow(H, 1.73) * cells;
+    }
+    if (e.type == EventType::Waterspout && !e.tornadic) return 6.4e-4 * std::pow(H, 1.73);   // sobre a água: fórmula marinha
+    return 3.44e-5 * std::pow(H, 4.9);
+}
+
+LightningFlash lightningAt(const std::vector<SevereEvent>& active, double timeSec, double camX, double camY, std::uint64_t seed) noexcept {
+    LightningFlash best;
+    const auto bin0 = static_cast<std::int64_t>(std::floor(timeSec / kBinS));
+    for (const auto& e : active) {
+        const double dc = std::hypot(e.x - camX, e.y - camY);
+        const double reach = e.type == EventType::Hurricane ? e.outerRadius + 120e3 : 120e3;
+        if (dc > reach) continue;
+        const double rate = stormLightningRate(e);
+        best.ratePerMin += rate;
+        const double p = 1.0 - std::exp(-rate * kBinS / 60.0);
+        // um flash dura < 0,4 s: basta olhar os 2 intervalos anteriores e o atual
+        for (std::int64_t b = bin0 - 2; b <= bin0; ++b) {
+            const std::uint64_t h = mixLightning(seed ^ (static_cast<std::uint64_t>(e.id) * 0xD1B54A32D192ED03ULL) ^ static_cast<std::uint64_t>(b) * 0x9E3779B97F4A7C15ULL);
+            if (u01(h) >= p) continue;
+            const std::uint64_t h2 = mixLightning(h), h3 = mixLightning(h2), h4 = mixLightning(h3);
+            const double t0 = (static_cast<double>(b) + u01(h2)) * kBinS;
+            const bool cg = u01(h3) < (e.type == EventType::Hurricane ? 0.10 : 0.25);   // fração nuvem-solo
+            const int strokes = cg ? 1 + static_cast<int>(u01(h4) * 4.0) : 1;           // CG: 1–4 descargas de retorno
+            // posição: supercélula → flanco dianteiro, 2–15 km do mesociclone; furacão → parede (rmax) e bandas
+            double r, th = u01(mixLightning(h4)) * 6.283185307179586;
+            const double ur = u01(mixLightning(h4 ^ 0x51ED27ULL));
+            if (e.type == EventType::Hurricane) r = ur < 0.7 ? e.rmax * (0.85 + 0.4 * ur) : e.rmax + (e.outerRadius * 0.6 - e.rmax) * ur;
+            else { r = 2e3 + 13e3 * ur * ur; th = e.heading + (th - 3.14159) * 0.6; }
+            const double fx = e.x + r * std::cos(th), fy = e.y + r * std::sin(th);
+            const double d = std::hypot(fx - camX, fy - camY);
+            // descarga mais forte nas primeiras; brilho visto cai com a distância (atenuação ~1/(1 + (d/5 km)²))
+            const double atten = 1.0 / (1.0 + (d / 5e3) * (d / 5e3)) * (cg ? 1.0 : 0.55);
+            for (int k = 0; k < strokes; ++k) {
+                const double ts = t0 + k * (0.04 + 0.04 * u01(mixLightning(h4 + static_cast<std::uint64_t>(k) + 7)));
+                if (timeSec < ts) break;
+                const double env = std::exp(-(timeSec - ts) / kStrokeDecayS) * (k == 0 ? 1.0 : 0.75);
+                const double I = env * atten * 2.0;   // 1,0 ≈ descarga de retorno nuvem-solo a 5 km
+                if (I > best.intensity) {
+                    best.intensity = I; best.x = fx; best.y = fy; best.cloudToGround = cg; best.stroke = k; best.eventId = e.id;
+                }
+            }
+        }
+    }
+    return best;
+}
+
 } // namespace girassol::meso

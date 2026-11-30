@@ -131,3 +131,45 @@ TEST(meso_30_dias_pelo_menos_3_eventos_severos_em_todas_as_sementes) {
     CHECK(maxTotal <= 8);
     CHECK(sumT > 0 && sumW > 0 && sumH > 0);   // os três tipos ocorrem
 }
+
+TEST(meso_relampagos_poisson_price_rind_descargas_e_posicao) {
+    // taxas de Price & Rind (1992): supercélula de 15 km → ~20 flashes/min; congestus marinho de 7 km → < 0,1/min
+    SevereEvent t; t.id = 3; t.type = EventType::Tornado; t.x = 800e3; t.y = 700e3; t.maxCape = 2500; t.heading = 0.6;
+    CHECK_NEAR(stormCloudTopKm(t), 15.0, 1e-9);
+    CHECK_NEAR(stormLightningRate(t), 3.44e-5 * std::pow(15.0, 4.9), 1e-9);
+    CHECK(stormLightningRate(t) > 10.0 && stormLightningRate(t) < 40.0);
+    SevereEvent w; w.id = 4; w.type = EventType::Waterspout; w.x = 800e3; w.y = 700e3;
+    CHECK(stormLightningRate(w) < 0.1);
+    SevereEvent h; h.id = 5; h.type = EventType::Hurricane; h.x = 900e3; h.y = 300e3; h.rmax = 30e3; h.outerRadius = 200e3;
+    CHECK(stormLightningRate(h) > 0.5 && stormLightningRate(h) < 10.0);   // furacões têm poucos relâmpagos (oceano)
+
+    // sem tempestade: escuridão
+    CHECK(lightningAt({}, 12.3, 0, 0).intensity == 0.0);
+    // conta flashes (subidas de intensidade a partir de ~0) em 1 h de tela a 100 Hz: média = taxa × 60 ± 15 %
+    const std::vector<SevereEvent> act{t};
+    int flashes = 0, cg = 0, multi = 0; double prev = 0, peak = 0; int lastStroke = 0; double maxR = 0, minR = 1e18;
+    for (int k = 0; k < 360000; ++k) {
+        const double ts = k * 0.01;
+        const LightningFlash f = lightningAt(act, ts, t.x + 4e3, t.y, 99);
+        if (f.intensity > 0.05 && prev <= 0.05 && f.stroke == 0) {
+            ++flashes; if (f.cloudToGround) ++cg;
+            const double r = std::hypot(f.x - t.x, f.y - t.y); maxR = std::max(maxR, r); minR = std::min(minR, r);
+        }
+        if (f.stroke > lastStroke && f.stroke >= 1) ++multi;
+        lastStroke = f.stroke;
+        prev = f.intensity; peak = std::max(peak, f.intensity);
+    }
+    CHECK(peak > 0.5 && peak <= 2.0 + 1e-9);
+    const double expected = stormLightningRate(t) * 60.0;
+    std::printf("    relâmpagos: %d flashes/h (esperado %.0f), %d nuvem-solo, %d descargas de retorno extras, r = %.1f–%.1f km\n",
+                flashes, expected, cg, multi, minR / 1000, maxR / 1000);
+    CHECK(std::abs(flashes - expected) < 0.15 * expected);
+    CHECK(cg > 0.12 * flashes && cg < 0.40 * flashes);
+    CHECK(multi > 0);                                     // descargas de retorno múltiplas (40–80 ms)
+    CHECK(minR >= 2e3 - 1 && maxR <= 15e3 + 1);           // flanco da supercélula
+    // determinismo e decaimento (≈ 35 ms por descarga)
+    const LightningFlash a = lightningAt(act, 1234.567, 0, 0, 7), b = lightningAt(act, 1234.567, 0, 0, 7);
+    CHECK(a.intensity == b.intensity && a.x == b.x);
+    // tempestade longe demais (> 120 km) não ilumina
+    CHECK(lightningAt(act, 50.0, t.x + 500e3, t.y).ratePerMin == 0.0);
+}
