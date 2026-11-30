@@ -186,6 +186,11 @@ std::vector<float> skyCubemap(int size, const SunState& sun, float cloudCover, f
 } // namespace girassol::gfx
 
 namespace girassol::gfx {
+SkySample waterTransmittance(double L) noexcept {
+    L = std::max(0.0, L);
+    return {static_cast<float>(std::exp(-0.45 * L)), static_cast<float>(std::exp(-0.065 * L)), static_cast<float>(std::exp(-0.028 * L))};
+}
+
 ContinentalTier continentalTierForRam(double ramGb, bool throttled) {
     ContinentalTier t;
     if (ramGb < 6.0) {          // 4 GB — ex.: Moto G62 5G / Adreno 619

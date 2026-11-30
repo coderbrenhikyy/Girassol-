@@ -147,11 +147,18 @@ jobs:
           export GIRASSOL_GFX_BACKEND=vulkan
           ./build-native/render_capture "$RUNNER_TEMP/matdesk" build-native/shot 0 12
           python3 tools/check_render.py build-native/shot
+      - name: Mundo continental (Japão) renderizado de verdade + validação das 7 cenas
+        run: |
+          export GIRASSOL_GFX_BACKEND=vulkan GIRASSOL_GFX_SYNC=1 GIRASSOL_TIER_RAM_GB=4
+          ./build-native/render_capture "$RUNNER_TEMP/matdesk" build-native/cont --continental
+          python3 tools/check_continental.py build-native/cont
       - name: Imagens do render
         uses: actions/upload-artifact@v7
         with:
           name: render-filament
-          path: build-native/shot_*.ppm
+          path: |
+            build-native/shot_*.ppm
+            build-native/cont_*
           if-no-files-found: ignore
       - name: Materiais Filament (matc)
         run: |

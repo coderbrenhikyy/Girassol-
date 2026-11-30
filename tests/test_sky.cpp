@@ -94,3 +94,24 @@ TEST(proctex_rocha_e_casca_periodicas_validas_e_deterministicas) {
         CHECK(synthesizeSurface(kind, 64).albedo == t.albedo);
     }
 }
+
+TEST(agua_beer_lambert_raso_visivel_fundo_azul_marinho) {
+    // caminho de ida e volta oblíquo = 1,6 × profundidade (como no shader)
+    const SkySample raso = waterTransmittance(1.6 * 1.0), medio = waterTransmittance(1.6 * 8.0), fundo = waterTransmittance(1.6 * 30.0);
+    CHECK(raso.g > 0.85f && raso.b > 0.9f);            // 1 m: areia e seixos visíveis
+    CHECK(raso.r < raso.g && raso.g < raso.b);          // o vermelho some primeiro
+    CHECK(medio.g > medio.r * 5.0f);                    // 2–15 m: verde-esmeralda/turquesa
+    CHECK(fundo.r < 1e-6f && fundo.g < 0.06f && fundo.b > 0.2f);   // > 25 m: só azul atravessa (azul-marinho)
+    for (double d = 0.0; d < 40.0; d += 0.5) { const SkySample a = waterTransmittance(d), b = waterTransmittance(d + 0.5); CHECK(b.r <= a.r && b.g <= a.g && b.b <= a.b); }
+}
+
+TEST(perfis_4_8_12_gb_conforme_especificacao) {
+    const ContinentalTier a = continentalTierForRam(4.0), b = continentalTierForRam(8.0), c = continentalTierForRam(16.0);
+    CHECK(a.instanceBudget == 65000 && a.volumetricSteps == 28 && a.pomSteps == 6 && a.shadowMapSize == 1024 && a.shadowCascades == 2 && !a.ssr);
+    CHECK(std::fabs(a.dynResMin - 0.60f) < 1e-6f && std::fabs(a.dynResMax - 0.85f) < 1e-6f);
+    CHECK(b.instanceBudget == 260000 && b.volumetricSteps == 56 && b.pomSteps == 16 && b.shadowMapSize == 2048 && b.shadowCascades == 3 && b.ssr && b.gtao);
+    CHECK(c.instanceBudget == 850000 && c.volumetricSteps == 96 && c.pomSteps == 32 && c.shadowMapSize == 4096 && c.shadowCascades == 4 && c.contactShadows);
+    CHECK(a.maxNodes < b.maxNodes && b.maxNodes < c.maxNodes);
+    const ContinentalTier hot = continentalTierForRam(16.0, true);
+    CHECK(hot.volumetricSteps < c.volumetricSteps && hot.instanceBudget < c.instanceBudget);
+}

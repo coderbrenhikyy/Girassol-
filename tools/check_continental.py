@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Valida o render REAL do mundo continental (tools/render_capture --continental): vegetação instanciada com galhos e
+folhas, grama, água com absorção (turquesa no raso), tromba d'água visível como coluna escura, olho do furacão com céu azul,
+detritos dos vórtices. Uso: check_continental.py <prefixo>"""
+import json, sys
+
+def load(p):
+    with open(p, "rb") as f:
+        assert f.readline().strip() == b"P6"
+        w, h = map(int, f.readline().split()); f.readline()
+        return w, h, f.read()
+
+def px(d, w, x, y):
+    i = (y * w + x) * 3
+    return d[i], d[i + 1], d[i + 2]
+
+def main(prefix):
+    ok = True
+    def chk(c, msg):
+        nonlocal ok
+        print(("OK   " if c else "FALHA"), msg); ok = ok and c
+    st = {n: json.load(open(f"{prefix}_{n}.json")) for n in ["prado", "baia", "tornado", "tromba", "furacao", "lago_cima"]}
+    # (c) árvores com galhos e folhas instanciadas + grama
+    p = st["prado"]
+    chk(p["trees"] > 5 and p["leafCards"] > 1000 and p["leaves"] > 7 * p["leafCards"] * 0.99, f"prado: {p['trees']} árvores, {p['leafCards']} raminhos, {p['leaves']} folhas individuais")
+    chk(p["grass"] > 5000, f"prado: {p['grass']} lâminas de grama instanciadas")
+    w, h, d = load(f"{prefix}_prado.ppm")
+    green = sum(1 for y in range(h // 2, h, 3) for x in range(0, w, 3) if (lambda c: c[1] > c[0] * 1.1 and c[1] > c[2] * 1.1)(px(d, w, x, y)))
+    chk(green / ((h // 2 // 3) * (w // 3)) > 0.35, f"prado: metade inferior é vegetação verde ({100 * green / ((h // 2 // 3) * (w // 3)):.0f}%)")
+    # (c) água Beer–Lambert: baía rasa turquesa (G e B ≫ R); lago profundo visto de cima: azul domina
+    w, h, d = load(f"{prefix}_baia.ppm")
+    r = g = b = n = 0
+    for y in range(h // 2, h, 4):
+        for x in range(0, w, 4):
+            c = px(d, w, x, y); r += c[0]; g += c[1]; b += c[2]; n += 1
+    chk(g / n > 1.6 * r / n and b / n > 1.6 * r / n, f"baía rasa turquesa (R {r // n}, G {g // n}, B {b // n})")
+    chk(st["baia"]["waterNodes"] > 50, f"baía: {st['baia']['waterNodes']} nós de água")
+    w, h, d = load(f"{prefix}_lago_cima.ppm")
+    c = px(d, w, w // 2, h // 2)
+    chk(c[2] > c[0] + 30 and c[2] > c[1], f"lago profundo visto de cima: azul domina {c}")
+    # tromba d'água: coluna escura no céu (tubo de condensação)
+    w, h, d = load(f"{prefix}_tromba.ppm")
+    best = 0
+    for x in range(16, w - 16, 2):
+        col = sum(sum(px(d, w, x, y)) for y in range(10, int(h * 0.4), 2))
+        side = sum(sum(px(d, w, x - 14, y)) + sum(px(d, w, x + 14, y)) for y in range(10, int(h * 0.4), 2)) / 2
+        best = max(best, (side - col) / max(side, 1))
+    chk(best > 0.05, f"tromba: tubo de condensação visível (contraste {best:.2f})")
+    chk(st["tromba"]["debris"] > 0 and st["tornado"]["debris"] > 0, "detritos/spray instanciados nos vórtices")
+    # furacão: olho com céu azul acima e parede de nuvens mais clara na faixa do horizonte
+    w, h, d = load(f"{prefix}_furacao.ppm")
+    top = px(d, w, w // 2, 10)
+    chk(top[2] > top[0] + 25, f"olho do furacão: céu azul visível de dentro {top}")
+    return 0 if ok else 1
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1]))

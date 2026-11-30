@@ -42,6 +42,11 @@ static int continental(const std::string& mat, const std::string& prefix) {
         st = e.continentalStats();
         const std::string out = prefix + "_" + name + ".ppm";
         writePpm(out, rgba, w, h);
+        if (FILE* js = std::fopen((prefix + "_" + name + ".json").c_str(), "w")) {
+            std::fprintf(js, "{\"nodes\":%d,\"pending\":%d,\"waterNodes\":%d,\"triangles\":%lld,\"trees\":%d,\"leafCards\":%lld,\"leaves\":%lld,\"grass\":%lld,\"debris\":%d}\n",
+                         st.nodes, st.nodesPending, st.waterNodes, st.triangles, st.trees, st.leafCards, st.leaves, st.grassBlades, st.debris);
+            std::fclose(js);
+        }
         std::printf("%-14s nós %d (pend %d, água %d) tri %lld árvores %d raminhos %lld (folhas %lld) grama %lld detritos %d → %s\n", name.c_str(), st.nodes, st.nodesPending,
                     st.waterNodes, st.triangles, st.trees, st.leafCards, st.leaves, st.grassBlades, st.debris, out.c_str());
         return true;

@@ -155,6 +155,9 @@ struct SunState {
 [[nodiscard]] SunState sunForHour(double hour, double dayOfYear, double latitudeDeg, float cloudCover);
 /// Radiância do céu na direção d (unitária) — gradiente Rayleigh/Mie simplificado, crepúsculo, nuvens, estrelas.
 [[nodiscard]] SkySample skyRadiance(Vec3f d, const SunState& sun, float cloudCover, float humidity);
+/// Transmitância de Beer–Lambert da água (mesmos coeficientes de girassol_ocean_lake.mat, m⁻¹: R 0,45, G 0,065, B 0,028)
+/// para um caminho de luz de `pathM` metros: T = e^{−σ·L}.
+[[nodiscard]] SkySample waterTransmittance(double pathM) noexcept;
 /// Cor do horizonte (usada pela névoa de perspectiva aérea).
 [[nodiscard]] SkySample skyHorizon(const SunState& sun, float cloudCover, float humidity);
 /// Cubemap RGB float de lado `size` (6 faces consecutivas, ordem +X −X +Y −Y +Z −Z, convenção OpenGL).
