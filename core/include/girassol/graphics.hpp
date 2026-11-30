@@ -30,6 +30,7 @@ struct ContinentalTier {
     float dynResMin = 0.80f, dynResMax = 1.0f;
     float treeNear = 140.0f, treeFar = 700.0f, grassRadius = 140.0f;
     int bladesPerPatch = 260;
+    int maxNodes = 420;            // teto de nós CDLOD (≈ triângulos de terreno)
 };
 /// 4 GB (Adreno 619 / Moto G62), 8 GB (Exynos/Mali), 12 GB+ (Dimensity/Immortalis).
 [[nodiscard]] ContinentalTier continentalTierForRam(double ramGb, bool thermalThrottled = false);
@@ -137,7 +138,7 @@ struct FrameData {
 };
 
 /// Estatísticas do último quadro continental (testes e painel Gráficos).
-struct ContinentalStats { int nodes = 0, nodesPending = 0, waterNodes = 0; long long triangles = 0; long long leaves = 0; long long grassBlades = 0; int trees = 0; int debris = 0; double nearestWaterDepth = -1; };
+struct ContinentalStats { int nodes = 0, nodesPending = 0, waterNodes = 0; long long triangles = 0; long long leaves = 0, leafCards = 0; long long grassBlades = 0; int trees = 0; int debris = 0; double nearestWaterDepth = -1; };
 
 /// Modelo de céu procedural (RGB linear relativo: 1.0 ≈ céu azul claro de meio-dia) — compartilhado por Filament
 /// (skybox/IBL), testes e ferramentas. Sem dependências além da libm.

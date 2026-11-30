@@ -87,18 +87,20 @@ struct Builder {
         const bool conifer = p.species != Species::Broadleaf;
         const V3 green = p.species == Species::AlpinePine ? V3{0.11f, 0.22f, 0.10f}
                         : p.species == Species::Cedar ? V3{0.09f, 0.20f, 0.12f} : V3{0.20f, 0.36f, 0.09f};
-        const int n = p.leavesPerTwig;
+        const int n = conifer ? std::max(3, p.leavesPerTwig / 2) : std::max(3, p.leavesPerTwig * 3 / 5);
         for (int i = 0; i < n; ++i) {
             const float f = static_cast<float>(i) / static_cast<float>(n);
-            const V3 at = sub(tip, mul(dir, twigLen * 0.6f * f));                       // distribuídas ao longo do galho
+            const V3 at = sub(tip, mul(dir, twigLen * 0.95f * f));                      // distribuídas ao longo de todo o galho
             const float az = kGolden * static_cast<float>(i) + rng.range(-0.3f, 0.3f);
             V3 along = deflect(dir, conifer ? rng.range(0.6f, 1.1f) : rng.range(0.7f, 1.3f), az);
             if (!conifer) along = norm(add(along, V3{0, -0.25f, 0}));                     // pecíolo pende um pouco
             V3 t, b; basis(along, t, b);
             V3 normal = norm(add(mul(b, 0.6f), V3{0, 0.8f, 0}));                         // lâmina voltada para o céu
             if (dot(normal, normal) < 0.5f) normal = V3{0, 1, 0};
-            if (conifer) leafQuad(at, normal, along, rng.range(0.10f, 0.16f), rng.range(0.025f, 0.04f), green, 1.0f);   // acículas
-            else leafQuad(at, normal, along, rng.range(0.11f, 0.19f), rng.range(0.07f, 0.12f), green, 1.0f);            // folha ovada
+            const float ls = p.leafScale;
+            // cada quad é um raminho recortado no shader: 7 folhas ovadas (folhosa) ou 24 acículas (conífera)
+            if (conifer) leafQuad(at, normal, along, rng.range(0.55f, 0.8f) * ls, rng.range(0.32f, 0.42f) * ls, green, 1.0f);
+            else leafQuad(at, normal, along, rng.range(0.75f, 1.05f) * ls, rng.range(0.55f, 0.72f) * ls, green, 1.0f);
         }
     }
 
@@ -110,6 +112,7 @@ struct Builder {
         vAccum += length;
         const V3 end = add(start, mul(dir, length));
         if (depth >= p.maxDepth || rEnd < minRadius) { foliage(end, dir, length); return; }
+        if (depth >= p.maxDepth - 2) foliage(end, dir, length * 0.8f);   // folhagem também nos ramos intermediários (copa cheia)
         const int k = rng.next() < 0.3f ? 3 : 2;
         float frac[3] = {rng.range(0.55f, 0.72f), 0, 0};
         if (k == 2) frac[1] = 1.0f - frac[0];

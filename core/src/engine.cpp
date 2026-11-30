@@ -10,6 +10,7 @@
 #include <sstream>
 
 namespace girassol {
+namespace { double satVaporHpaRatio(double t, double td) { return meso::satVaporHpa(td) / meso::satVaporHpa(t); } }
 
 Engine::Engine(std::uint64_t seed, const DeviceProfile& device) : device_(device), plan_(MemoryTierManager::plan(device)) {
     WorldConfig cfg;
@@ -80,6 +81,7 @@ int Engine::catchUp(double elapsedRealSec, int maxTicks) {
     carry_ -= n;
     if (carry_ > maxTicks) carry_ = 0.0;   // atraso excessivo: descarta (o mundo não "corre" infinitamente para alcançar)
     stepLocked(n);
+    if (meso_ && n > 0) meso_->step(static_cast<double>(n));   // a meteorologia continental anda com o relógio do mundo
     return n;
 }
 
@@ -313,6 +315,22 @@ void Engine::detachGraphicsSurface() {
 
 void Engine::orbitGraphicsCamera(float yawDelta, float pitchDelta, float zoomDelta) {
     std::lock_guard lk(mu_);
+    if (contEnabled_ && japan_) {
+        // voo livre: arrastar gira a vista; pinça avança/recua com velocidade proporcional à altura sobre o solo
+        if (std::isfinite(yawDelta)) cont_.yaw += std::clamp(static_cast<double>(yawDelta), -1.0, 1.0);
+        if (std::isfinite(pitchDelta)) cont_.pitch = std::clamp(cont_.pitch + std::clamp(static_cast<double>(pitchDelta), -1.0, 1.0), -1.45, 1.45);
+        if (std::isfinite(zoomDelta) && zoomDelta != 0.0f) {
+            const double ground = std::max(0.0, japan_->elevation(cont_.camX, cont_.camY, 2.0));
+            const double agl = std::max(1.0, cont_.camZ - ground);
+            const double step = std::clamp(static_cast<double>(zoomDelta), -1.0, 1.0) * std::max(15.0, agl * 0.9);
+            cont_.camX += std::sin(cont_.yaw) * std::cos(cont_.pitch) * step;
+            cont_.camY += std::cos(cont_.yaw) * std::cos(cont_.pitch) * step;
+            cont_.camZ += std::sin(cont_.pitch) * step;
+            const double g2 = std::max(0.0, japan_->elevation(cont_.camX, cont_.camY, 2.0));
+            cont_.camZ = std::clamp(cont_.camZ, g2 + 1.8, 30000.0);
+        }
+        return;
+    }
     if (std::isfinite(yawDelta)) gfxYaw_ += std::clamp(yawDelta, -1.0f, 1.0f);
     if (std::isfinite(pitchDelta)) gfxPitch_ = std::clamp(gfxPitch_ + pitchDelta, 0.18f, 1.38f);
     if (std::isfinite(zoomDelta)) gfxDistance_ *= girassol::dm::exp(-std::clamp(zoomDelta, -1.0f, 1.0f));
@@ -397,6 +415,130 @@ void Engine::composeFrame() {
     const double phase = kTau * static_cast<double>(tick % 24) / 24.0;
     frame.sunElevation = static_cast<float>(girassol::dm::sin(phase - 1.57079632679489661923));
     fillAtmosphere(frame);
+    updateContinentalFrame(frame);
+}
+
+gfx::ContinentalTier Engine::currentTier() const {
+    double ram = static_cast<double>(device_.totalRamBytes) / double(1ULL << 30);
+    // a GPU limita o perfil: Adreno 6xx de entrada / Mali-G5x não recebem o perfil alto só pela RAM
+    std::string g = gpuRenderer_;
+    std::transform(g.begin(), g.end(), g.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    auto has = [&](const char* k) { return g.find(k) != std::string::npos; };
+    if (has("adreno") && (has(" 6") || has("(tm) 6") || has(" 5"))) ram = std::min(ram, 5.0);
+    if (has("mali-g5") || has("mali-g3") || has("powervr") || has("llvmpipe") || has("swiftshader")) ram = std::min(ram, 5.0);
+    if (has("mali-g7") || has("xclipse")) ram = std::min(ram, 10.0);
+    const bool throttled = bio_.fidelity <= 2;   // biosfera térmica (MB-v1.0) rebaixou a fidelidade
+    return gfx::continentalTierForRam(ram, throttled);
+}
+
+void Engine::ensureContinental() {
+    if (japan_) return;
+    japan_ = std::make_unique<japan::JapanWorld>(world_->cfg.seed);
+    meso_ = std::make_unique<meso::MesoscaleWeather>(*japan_, world_->cfg.seed ^ 0xA5A5A5A5ULL);
+    // começa no corredor central, perto da baía, olhando para a cordilheira
+    const japan::D3 p = japan_->regionAnchor(japan::Biome::CorridorPlain);
+    cont_.camX = p.x; cont_.camY = p.y; cont_.camZ = std::max(0.0, japan_->elevation(p.x, p.y, 2.0)) + 45.0;
+    cont_.yaw = 5.6; cont_.pitch = -0.06;
+    local_ = std::make_unique<phys::LocalPhysics>(*japan_, cont_.camX, cont_.camY, false);
+    contLast_ = std::chrono::steady_clock::now();
+}
+
+void Engine::updateContinentalFrame(gfx::FrameData& frame) {
+    frame.continental = nullptr;
+    if (!contEnabled_ || !renderBackend_) return;
+    ensureContinental();
+    const auto now = std::chrono::steady_clock::now();
+    const double dt = std::clamp(std::chrono::duration<double>(now - contLast_).count(), 0.0, 0.25);
+    contLast_ = now;
+    contAnim_ += dt;
+    // clima sob a câmera vindo da mesoescala
+    const meso::CellState c = meso_->sampleAt(cont_.camX, cont_.camY);
+    frame.cloudCover = static_cast<float>(std::clamp(meso_->cloudAt(cont_.camX, cont_.camY), 0.0, 1.0));
+    frame.precipitation = static_cast<float>(std::max(0.0, meso_->rainAt(cont_.camX, cont_.camY)));
+    frame.humidity = static_cast<float>(std::clamp(satVaporHpaRatio(c.t2, c.td2), 0.0, 1.0));
+    double wu = 0, wv = 0, ww = 0; meso_->windAt(cont_.camX, cont_.camY, 10.0, wu, wv, ww);
+    frame.windMs = static_cast<float>(std::hypot(wu, wv));
+    frame.latitudeDeg = static_cast<float>(20.0 + 14.4 * cont_.camY / japan::kDomainM);
+    // física local de 2 km: chuva da mesoescala, insolação, cicatrizes dos tornados
+    local_->recenter(cont_.camX, cont_.camY);
+    local_->step(dt * 4.0, frame.precipitation, std::clamp(static_cast<double>(frame.sunElevation), 0.0, 1.0) * (1.0 - frame.cloudCover));
+    for (const auto& e : meso_->active()) if (e.type == meso::EventType::Tornado) {
+        std::size_t& done = scarProgress_[e.id];
+        if (e.track.size() > done + 1) {
+            std::vector<japan::D3> seg(e.track.begin() + static_cast<std::ptrdiff_t>(done ? done - 1 : 0), e.track.end());
+            local_->applyScar(seg, std::max(6.0, e.vortex.coreRadius * 0.6), 0.05 + 0.002 * e.vmax);
+            done = e.track.size();
+        }
+    }
+    cont_.world = japan_.get(); cont_.weather = meso_.get(); cont_.local = local_.get();
+    cont_.timeSec = contAnim_;
+    cont_.tier = currentTier();
+    frame.continental = &cont_;
+}
+
+bool Engine::continentalGoto(int region) {
+    std::lock_guard lk(mu_);
+    ensureContinental();
+    japan::D3 p{};
+    double alt = 60.0, yaw = cont_.yaw, pitch = -0.08;
+    switch (region) {
+        case 0: p = japan_->regionAnchor(japan::Biome::Alpine); alt = 120.0; pitch = 0.02; break;
+        case 1: p = japan_->regionAnchor(japan::Biome::CorridorPlain); alt = 1.7; pitch = 0.02; break;   // altura dos olhos no prado
+        case 2: p = japan_->regionAnchor(japan::Biome::ShallowBay); alt = 18.0; pitch = -0.12; break;
+        case 3: p = japan_->regionAnchor(japan::Biome::SouthTropicalSea); alt = 40.0; break;
+        case 4: { const japan::D3 f = japan_->peakLocation(); p = {f.x + 34000.0, f.y - 30000.0, 0}; alt = 350.0; yaw = std::atan2(f.x - p.x, f.y - p.y); pitch = 0.07; break; }   // fora da base do cone (38 km)
+        case 5: { const auto& L = japan_->lakes()[1 % japan_->lakes().size()]; p = {L.x + L.radius * 1.15, L.y, 0}; alt = 6.0; yaw = std::atan2(L.x - p.x, L.y - p.y); pitch = -0.1; break; }
+        case 6: {
+            const meso::SevereEvent* best = nullptr; double bd = 1e18;
+            for (const auto& e : meso_->active()) { const double d = std::hypot(e.x - cont_.camX, e.y - cont_.camY); if (d < bd) { bd = d; best = &e; } }
+            if (!best) return false;
+            const double back = best->type == meso::EventType::Hurricane ? best->eyeRadius * 0.5 : 2500.0;
+            p = {best->x - back, best->y - back, 0}; yaw = std::atan2(best->x - p.x, best->y - p.y);
+            alt = best->type == meso::EventType::Hurricane ? 900.0 : 60.0; pitch = best->type == meso::EventType::Hurricane ? 0.25 : 0.12;
+            break;
+        }
+        default: return false;
+    }
+    cont_.camX = p.x; cont_.camY = p.y;
+    const double ground = std::max(0.0, japan_->elevation(p.x, p.y, 2.0));
+    const double ws = japan_->waterSurface(p.x, p.y);
+    cont_.camZ = std::max(ground, std::isfinite(ws) ? ws : ground) + alt;
+    cont_.yaw = yaw; cont_.pitch = pitch;
+    if (local_) local_->recenter(cont_.camX, cont_.camY);
+    return true;
+}
+
+void Engine::setContinentalCamera(double x, double y, double z, double yaw, double pitch) {
+    std::lock_guard lk(mu_);
+    ensureContinental();
+    cont_.camX = x; cont_.camY = y; cont_.camZ = z; cont_.yaw = yaw; cont_.pitch = std::clamp(pitch, -1.45, 1.45);
+    if (local_) local_->recenter(x, y);
+}
+
+void Engine::setGpuRenderer(const std::string& r) { std::lock_guard lk(mu_); gpuRenderer_ = r.substr(0, 128); }
+
+void Engine::stepWeather(double hours) { std::lock_guard lk(mu_); ensureContinental(); meso_->step(hours); }
+
+gfx::ContinentalStats Engine::continentalStats() {
+    std::lock_guard lk(mu_);
+    return renderBackend_ ? renderBackend_->continentalStats() : gfx::ContinentalStats{};
+}
+
+std::string Engine::continentalJson() {
+    std::lock_guard lk(mu_);
+    ensureContinental();
+    const japan::Sample s = japan_->sample(cont_.camX, cont_.camY, 4.0);
+    const gfx::ContinentalStats st = renderBackend_ ? renderBackend_->continentalStats() : gfx::ContinentalStats{};
+    const gfx::ContinentalTier t = currentTier();
+    const meso::CellState c = meso_->sampleAt(cont_.camX, cont_.camY);
+    std::ostringstream o;
+    o.precision(7);
+    o << "{\"x\":" << cont_.camX << ",\"y\":" << cont_.camY << ",\"alt\":" << cont_.camZ << ",\"solo\":" << s.elevation
+      << ",\"bioma\":\"" << japan::biomeName(s.biome) << "\",\"areaKm2\":" << japan::kTargetLandKm2 << ",\"t2\":" << c.t2 << ",\"cape\":" << c.cape
+      << ",\"srh\":" << c.srh << ",\"chuva\":" << meso_->rainAt(cont_.camX, cont_.camY) << ",\"nuvens\":" << meso_->cloudAt(cont_.camX, cont_.camY)
+      << ",\"perfil\":\"" << t.name << "\",\"render\":{\"nos\":" << st.nodes << ",\"pendentes\":" << st.nodesPending << ",\"triangulos\":" << st.triangles
+      << ",\"arvores\":" << st.trees << ",\"folhas\":" << st.leaves << ",\"grama\":" << st.grassBlades << ",\"detritos\":" << st.debris << "},\"clima\":" << meso_->json(10) << "}";
+    return o.str();
 }
 
 bool Engine::renderGraphicsFrame() {

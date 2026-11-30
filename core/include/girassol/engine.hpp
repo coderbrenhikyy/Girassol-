@@ -1,6 +1,9 @@
 // Projeto Girassol v3.1.0 — engine.hpp
 // Fachada thread-safe: World + plano de memória + SQLite WAL + LLM local opcional + voz PT-BR.
 #pragma once
+#include "girassol/GirassolJapanWorldScale.hpp"
+#include "girassol/GirassolLocalPhysics.hpp"
+#include "girassol/GirassolMesoscaleWeather.hpp"
 #include "girassol/graphics.hpp"
 #include "girassol/llm_bridge.hpp"
 #include "girassol/memory_tier_manager.hpp"
@@ -10,6 +13,8 @@
 #include "girassol/world.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <unordered_map>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -83,6 +88,22 @@ public:
     /// GIRASSOL_GFX_BACKEND=vulkan|gles; senão o backend é NOOP e a captura devolve false).
     bool attachHeadlessGraphics(int width, int height, const std::string& materialDir);
     [[nodiscard]] bool captureGraphics(std::vector<std::uint8_t>& rgba, int& width, int& height);
+    // ───── Mundo continental (tamanho do Japão) da aba Mundo ─────
+    /// Liga/desliga o mundo continental no 3D (padrão: ligado). Criado sob demanda (geografia + meteorologia + física local).
+    void setContinental(bool on) { std::lock_guard lk(mu_); contEnabled_ = on; }
+    /// Leva a câmera a uma região: 0 cordilheira, 1 corredor de planícies, 2 baía rasa, 3 mar tropical do sul, 4 vulcão,
+    /// 5 lago cristalino, 6 evento severo ativo mais próximo (tornado/tromba/furacão). Devolve false se não houver destino.
+    bool continentalGoto(int region);
+    /// Posição, bioma, clima sob a câmera, eventos ativos/histórico, estatísticas de render e perfil de hardware (JSON).
+    [[nodiscard]] std::string continentalJson();
+    /// Câmera do mundo continental em double (testes/ferramentas).
+    void setContinentalCamera(double x, double y, double z, double yaw, double pitch);
+    /// GL_RENDERER do aparelho (ajusta o perfil 4/8/12 GB: GPUs de entrada não recebem o perfil alto só pela RAM).
+    void setGpuRenderer(const std::string& renderer);
+    /// Avança a meteorologia de mesoescala sem avançar o mundo (testes).
+    void stepWeather(double hours);
+    [[nodiscard]] meso::MesoscaleWeather* weatherUnsafe() { return meso_.get(); }
+    [[nodiscard]] gfx::ContinentalStats continentalStats();
     void setGraphicsCamera(float yaw, float pitch, float distance) { std::lock_guard lk(mu_); gfxYaw_ = yaw; gfxPitch_ = std::clamp(pitch, 0.05f, 1.5f); gfxDistance_ = std::max(2.0f, distance); }
     void orbitGraphicsCamera(float yawDelta, float pitchDelta, float zoomDelta);
     /// Amostra térmica/energética → decisão do GirassolBiosphereController (fidelidade, cadência da cognição...).
@@ -104,12 +125,24 @@ private:
     std::unique_ptr<Database> db_;
     std::unique_ptr<omega::GiraV10OmegaEngine> omega_;
     void composeFrame();
+    void ensureContinental();
+    void updateContinentalFrame(gfx::FrameData& frame);
+    [[nodiscard]] gfx::ContinentalTier currentTier() const;
     void fillAtmosphere(gfx::FrameData& frame);
     gfx::GraphicsPlan gfxPlan_;
     gfx::FrameData gfxFrameCache_;
     std::int64_t gfxFrameCacheTick_ = -1;
     std::uint64_t gfxFrameRevision_ = 0;
     std::unique_ptr<gfx::IRenderBackend> renderBackend_;
+    std::unique_ptr<japan::JapanWorld> japan_;
+    std::unique_ptr<meso::MesoscaleWeather> meso_;
+    std::unique_ptr<phys::LocalPhysics> local_;
+    gfx::ContinentalView cont_;
+    bool contEnabled_ = true;
+    std::chrono::steady_clock::time_point contLast_{};
+    double contAnim_ = 0;
+    std::string gpuRenderer_;
+    std::unordered_map<std::uint32_t, std::size_t> scarProgress_;
     float gfxYaw_ = 0.72f;
     float gfxPitch_ = 0.62f;
     float gfxDistance_ = 64.0f;

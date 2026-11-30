@@ -33,7 +33,10 @@ struct TreeModel {
     std::vector<std::uint32_t> leafIndices;      // 6 índices por folha (2 triângulos)
     std::vector<Fork> forks;
     std::uint32_t branchCount = 0;
+    /// Raminhos (quads) — cada um recortado no shader com várias folhas.
     [[nodiscard]] std::uint32_t leafCount() const noexcept { return static_cast<std::uint32_t>(leaves.size() / 4); }
+    /// Folhas/acículas individuais desenhadas: 7 por raminho de folhosa, 24 por ramo de conífera.
+    [[nodiscard]] std::uint32_t individualLeaves() const noexcept { return leafCount() * (species == Species::Broadleaf ? 7U : 24U); }
 };
 
 struct TreeParams {
@@ -42,6 +45,7 @@ struct TreeParams {
     int maxDepth = 5;              // níveis de ramificação
     int leavesPerTwig = 10;        // folhas por galho terminal
     int radialSegments = 7;        // lados dos tubos
+    float leafScale = 1.0f;        // LOD distante: menos folhas, maiores (cobertura equivalente)
     std::uint32_t seed = 1;
 };
 

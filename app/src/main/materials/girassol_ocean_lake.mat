@@ -21,7 +21,10 @@ material {
 
 vertex {
     // 4 ondas de Gerstner com vetores de onda inteiros sobre 512 m (periodicidade exata do bloco de UV)
-    void gerstner(vec2 p, vec2 k, float amp, float steep, float t, inout vec3 off, inout vec3 dn) {
+    void gerstner(vec2 p, vec2 k, float amp, float steep, float t, float spacing, inout vec3 off, inout vec3 dn) {
+        // anti-aliasing: componente some quando o comprimento de onda fica menor que ~4 espaçamentos de vértice
+        float lambda = 6.2831853 / max(length(k), 1e-4);
+        amp *= smoothstep(2.0 * spacing, 4.0 * spacing, lambda);
         float w = sqrt(9.80665 * length(k));
         float ph = dot(k, p) - w * t;
         vec2 dir = normalize(k);
@@ -35,15 +38,17 @@ vertex {
         material.custom = mesh_custom0;
         float ws = materialParams.windSpeed;
         vec2 wd = normalize(materialParams.windDir + vec2(1e-4));
-        float a = clamp(0.012 * ws * ws, 0.02, 6.0) * clamp(depth / 8.0, 0.08, 1.0);   // espectro cresce com o vento, cai no raso
+        float camDist = length(material.worldPosition.xyz);
+        float a = clamp(0.012 * ws * ws, 0.02, 6.0) * clamp(depth / 8.0, 0.08, 1.0);   // espectro cresce com o vento e cai no raso
+        float spacing = max(0.5, camDist * 0.012);   // espaçamento típico dos vértices CDLOD a essa distância
         float t = materialParams.timeSec;
         vec3 off = vec3(0.0), dn = vec3(0.0, 1.0, 0.0);
         float tau = 6.2831853 / 512.0;
         vec2 base = wd * 6.0;
-        gerstner(p, tau * vec2(floor(base.x + 0.5) * 1.0, floor(base.y + 0.5) * 1.0 + 1.0), a * 0.50, 0.7, t, off, dn);
-        gerstner(p, tau * vec2(floor(base.x * 2.0 + 0.5) + 3.0, floor(base.y * 2.0 + 0.5) - 2.0), a * 0.22, 0.6, t, off, dn);
-        gerstner(p, tau * vec2(floor(base.x * 4.0 + 0.5) - 5.0, floor(base.y * 4.0 + 0.5) + 7.0), a * 0.10, 0.5, t, off, dn);
-        gerstner(p, tau * vec2(floor(base.x * 9.0 + 0.5) + 11.0, floor(base.y * 9.0 + 0.5) - 13.0), a * 0.04, 0.4, t, off, dn);
+        gerstner(p, tau * vec2(floor(base.x + 0.5) * 1.0, floor(base.y + 0.5) * 1.0 + 1.0), a * 0.50, 0.7, t, spacing, off, dn);
+        gerstner(p, tau * vec2(floor(base.x * 2.0 + 0.5) + 3.0, floor(base.y * 2.0 + 0.5) - 2.0), a * 0.22, 0.6, t, spacing, off, dn);
+        gerstner(p, tau * vec2(floor(base.x * 4.0 + 0.5) - 5.0, floor(base.y * 4.0 + 0.5) + 7.0), a * 0.10, 0.5, t, spacing, off, dn);
+        gerstner(p, tau * vec2(floor(base.x * 9.0 + 0.5) + 11.0, floor(base.y * 9.0 + 0.5) - 13.0), a * 0.04, 0.4, t, spacing, off, dn);
         material.worldPosition.xyz += vec3(off.x, off.y, -off.z);
         material.waveN = vec4(normalize(vec3(dn.x, dn.y, -dn.z)), 0.0);
     }
@@ -61,10 +66,12 @@ fragment {
         vec2 uv = getUV0();
         float depth = max(variable_custom.x, 0.0);
         float t = materialParams.timeSec;
+        float dist = length(getWorldPosition() - getWorldCameraPosition());
+        float fadeN = 1.0 / (1.0 + dist / 35.0);                         // micro-ondas somem com a distância (sem moiré)
         // micro-ondas (normal de detalhe) + anéis de chuva
         vec2 m = vec2(sin(uv.x * 2.1 + t * 1.9) + sin((uv.x + uv.y) * 3.7 - t * 2.6), sin(uv.y * 2.6 - t * 1.6) + sin((uv.x - uv.y) * 4.3 + t * 2.2)) * 0.035;
         if (materialParams.rain > 0.05) m += ripples(uv, t) * clamp(materialParams.rain / 10.0, 0.0, 1.0);
-        material.normal = normalize(vec3(m, 1.0));
+        material.normal = normalize(vec3(m * fadeN, 1.0));
         prepareMaterial(material);
         // Beer–Lambert: coeficientes de absorção da água pura + matéria em suspensão (m⁻¹)
         vec3 sigma = vec3(0.45, 0.065, 0.028);

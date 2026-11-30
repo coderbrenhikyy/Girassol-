@@ -19,6 +19,7 @@
 #include <filament/Texture.h>
 #include <filament/TextureSampler.h>
 #include "girassol/proctex.hpp"
+#include "graphics_continental.hpp"
 #include <backend/PixelBufferDescriptor.h>
 #include <geometry/SurfaceOrientation.h>
 #include <math/quat.h>
@@ -217,7 +218,9 @@ public:
     }
 
     bool render(const FrameData& f) override {
-        if (!engine_ || f.side <= 1) return false;
+        if (!engine_) return false;
+        if (f.continental) return renderContinental(f);
+        if (f.side <= 1) return false;
         const std::size_t n = static_cast<std::size_t>(f.side) * static_cast<std::size_t>(f.side);
         if (f.heights.size() != n || f.biomass.size() != n || f.water.size() != n || f.fire.size() != n) return false;
         if ((!f.faunaDensity.empty() && f.faunaDensity.size() != n) ||
@@ -270,6 +273,7 @@ public:
 
     void detach() override {
         if (!engine_) return;
+        cont_.reset();
         auto& em = utils::EntityManager::get();
         if (!terrain_.isNull()) { scene_->remove(terrain_); engine_->destroy(terrain_); em.destroy(terrain_); terrain_ = {}; }
         destroyVegetation();
@@ -310,6 +314,83 @@ public:
 
     std::uint64_t framesRendered() const override { return frames_; }
     ~FilamentBackend() override { detach(); }
+
+    ContinentalStats continentalStats() const override { return cont_ ? cont_->stats() : ContinentalStats{}; }
+
+    /// Mundo continental (Japão): câmera relativa na origem, CDLOD, água, vegetação instanciada, nuvens volumétricas.
+    bool renderContinental(const FrameData& f) {
+        const ContinentalView& v = *f.continental;
+        if (!cont_) {
+            // a ilha pequena deixa de ser desenhada
+            destroyVegetation(); destroyWildlife(); destroyWater(); destroyStructures();
+            if (!terrain_.isNull()) { scene_->remove(terrain_); engine_->destroy(terrain_); utils::EntityManager::get().destroy(terrain_); terrain_ = {}; }
+            cont_ = std::make_unique<ContinentalScene>(*engine_, *scene_, materialDir_);
+            if (!cont_->ok()) { std::fprintf(stderr, "[gfx] cena continental: materiais ausentes em %s\n", materialDir_.c_str()); cont_.reset(); return false; }
+            contTier_ = nullptr;
+        }
+        if (contTier_ != v.tier.name) { applyContinentalTier(v.tier); contTier_ = v.tier.name; }
+        camera_->setProjection(55.0, static_cast<double>(std::max(1, width_)) / std::max(1, height_), 0.2, 600000.0, Camera::Fov::VERTICAL);
+        const SunState sun = sunForHour(f.hour, f.dayOfYear, f.latitudeDeg, f.cloudCover);
+        updateSky(f, sun);
+        updateAtmosphere(f, sun);
+        {   // névoa em escala real: visibilidade ~60 km no ar limpo, cai com umidade e chuva; nível do mar relativo à câmera
+            View::FogOptions fog;
+            fog.enabled = true;
+            const SkySample hz = skyHorizon(sun, f.cloudCover, f.humidity);
+            fog.color = {hz.r, hz.g, hz.b};
+            fog.density = static_cast<float>(1.4e-5 + 4.0e-5 * std::clamp(static_cast<double>(f.humidity), 0.0, 1.0) * 0.5 + 6.0e-5 * std::clamp(f.precipitation / 20.0, 0.0, 1.0));
+            fog.distance = 250.0f;
+            fog.height = static_cast<float>(-v.camZ);
+            fog.heightFalloff = 1.0f / 1800.0f;
+            fog.maximumOpacity = 0.92f;
+            fog.cutOffDistance = 5.0e5f;
+            if (dbg() & 1) fog.enabled = false;
+            view_->setFogOptions(fog);
+        }
+        cont_->update(v, *camera_, sun, f.cloudCover, f.precipitation);
+        if (realHeadless_) engine_->flushAndWait();   // GPU por software (testes): espera o quadro anterior em vez de pular
+        if (renderer_->beginFrame(swap_)) {
+            renderer_->render(view_);
+            if (wantCapture_ && realHeadless_) {
+                capturePixels_.assign(static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_) * 4U, 0U);
+                captureW_ = width_; captureH_ = height_; captureDone_ = false;
+                backend::PixelBufferDescriptor pb(capturePixels_.data(), capturePixels_.size(), backend::PixelDataFormat::RGBA, backend::PixelDataType::UBYTE,
+                    [](void*, size_t, void* user) { *static_cast<bool*>(user) = true; }, &captureDone_);
+                renderer_->readPixels(0, 0, static_cast<uint32_t>(width_), static_cast<uint32_t>(height_), std::move(pb));
+            }
+            renderer_->endFrame();
+            ++frames_;
+            return true;
+        }
+        if (dbg() & 8) std::fprintf(stderr, "[gfx] beginFrame recusou o quadro continental\n");
+        return false;
+    }
+
+    void applyContinentalTier(const ContinentalTier& t) {
+        View::DynamicResolutionOptions dr; dr.enabled = t.dynResMin < 0.99f; dr.minScale = {t.dynResMin, t.dynResMin}; dr.maxScale = {t.dynResMax, t.dynResMax};
+        dr.quality = QualityLevel::MEDIUM;
+        view_->setDynamicResolutionOptions(dr);
+        View::ScreenSpaceReflectionsOptions ssr; ssr.enabled = t.ssr; ssr.maxDistance = 120.0f; ssr.thickness = 0.4f;
+        view_->setScreenSpaceReflectionsOptions(ssr);
+        View::AmbientOcclusionOptions ao; ao.enabled = t.gtao || t.shadowMapSize >= 1024; ao.radius = 1.2f; ao.intensity = 1.0f;
+        ao.aoType = t.gtao ? View::AmbientOcclusionOptions::AmbientOcclusionType::GTAO : View::AmbientOcclusionOptions::AmbientOcclusionType::SAO;
+        ao.quality = t.gtao ? QualityLevel::MEDIUM : QualityLevel::LOW;
+        view_->setAmbientOcclusionOptions(ao);
+        auto& lm = engine_->getLightManager();
+        if (auto li = lm.getInstance(sun_); li.isValid()) {
+            LightManager::ShadowOptions so = lm.getShadowOptions(li);
+            so.mapSize = static_cast<uint32_t>(t.shadowMapSize);
+            so.shadowCascades = static_cast<uint8_t>(std::clamp(t.shadowCascades, 1, 4));
+            so.shadowFar = 900.0f;
+            so.screenSpaceContactShadows = t.contactShadows;
+            lm.setShadowOptions(li, so);
+        }
+        // ACES (filme) no mundo continental
+        if (grading_) engine_->destroy(grading_);
+        ACESToneMapper aces;
+        grading_ = ColorGrading::Builder().toneMapper(&aces).contrast(1.05f).saturation(1.02f).build(*engine_);
+        view_->setColorGrading(grading_);
+    }
 
     bool capture(const FrameData& f, std::vector<std::uint8_t>& rgba, int& w, int& h) override {
         if (!engine_ || !realHeadless_) return false;
@@ -979,6 +1060,7 @@ private:
     std::vector<TerrainVertex> structuresVerts_; std::vector<uint32_t> structuresIndices_;
     std::string materialDir_;
     std::chrono::steady_clock::time_point t0_ = std::chrono::steady_clock::now(); bool realHeadless_ = false;
+    std::unique_ptr<ContinentalScene> cont_; const char* contTier_ = nullptr;
     bool headless_ = false, vegetationDirty_ = true, wildlifeDirty_ = true, environmentDirty_ = true;
     std::int64_t terrainDataTick_ = -1, vegetationTick_ = -1, wildlifeTick_ = -1, environmentTick_ = -1;
     std::uint64_t terrainRevision_ = 0, vegetationRevision_ = 0, wildlifeRevision_ = 0, environmentRevision_ = 0;

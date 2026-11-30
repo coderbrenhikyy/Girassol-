@@ -99,7 +99,6 @@ private:
     std::vector<double> spineS_;               // comprimento acumulado normalizado
     static constexpr int kField = 256;         // campo de distância ao arco (6,25 km/célula)
     std::vector<float> distField_, tField_;
-    double halfWidthM_ = 130000.0;
     double seaOffset_ = 0.0;
     double fujiX_ = 0, fujiY_ = 0;
     std::vector<Lake> lakes_;

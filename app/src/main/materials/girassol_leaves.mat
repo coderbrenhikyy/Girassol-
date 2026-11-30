@@ -55,13 +55,38 @@ fragment {
         vec4 c = getColor();
         float alpha;
         float shape = materialParams.shape;
-        if (shape < 0.5) {            // folha ovada com nervura central e serrilhado
-            float halfW = sin(clamp(uv.y, 0.0, 1.0) * 3.14159) * 0.46 + 0.02 * sin(uv.y * 60.0);
-            alpha = step(abs(uv.x - 0.5), halfW) * step(0.02, uv.y);
-            float rib = exp(-abs(uv.x - 0.5) * 60.0);
-            c.rgb *= 0.85 + 0.3 * rib;
-        } else if (shape < 1.5) {     // acícula
-            alpha = step(abs(uv.x - 0.5), 0.35 * (1.0 - uv.y * 0.6));
+        if (shape < 0.5) {
+            // raminho de folhosa: haste central com 7 folhas ovadas alternadas (cada uma com nervura e serrilhado)
+            alpha = step(abs(uv.x - 0.5), 0.012) * step(uv.y, 0.92);                 // haste
+            float tone = 1.0;
+            for (int k = 0; k < 7; k++) {
+                float fk = float(k);
+                float side = (mod(fk, 2.0) < 0.5) ? -1.0 : 1.0;
+                vec2 base = vec2(0.5, 0.1 + fk * 0.12);
+                vec2 dir = normalize(vec2(side * 0.75, 0.66));
+                vec2 rel = uv - base;
+                float along = dot(rel, dir), across = dot(rel, vec2(-dir.y, dir.x));
+                float len = k == 6 ? 0.30 : 0.26 - fk * 0.008;
+                float t = along / len;
+                float halfW = sin(clamp(t, 0.0, 1.0) * 3.14159) * len * 0.36 * (1.0 + 0.06 * sin(t * 40.0));
+                float inside = step(0.0, t) * step(t, 1.0) * step(abs(across), halfW);
+                if (k == 6) { rel = uv - vec2(0.5, 0.86); t = rel.y / len + 0.0; halfW = sin(clamp(rel.y / 0.14, 0.0, 1.0) * 3.14159) * 0.08; inside = step(0.0, rel.y) * step(rel.y, 0.14) * step(abs(rel.x), halfW); }
+                if (inside > 0.5) { alpha = 1.0; tone = 0.88 + 0.25 * exp(-abs(across) * 90.0) + 0.06 * fk / 7.0; }
+            }
+            c.rgb *= tone;
+        } else if (shape < 1.5) {
+            // ramo de conífera: haste com 24 acículas em espinha de peixe
+            alpha = step(abs(uv.x - 0.5), 0.015) * step(uv.y, 0.95);
+            for (int k = 0; k < 24; k++) {
+                float fk = float(k);
+                float side = (mod(fk, 2.0) < 0.5) ? -1.0 : 1.0;
+                vec2 base = vec2(0.5, 0.04 + fk * 0.038);
+                vec2 dir = normalize(vec2(side * 0.9, 0.45));
+                vec2 rel = uv - base;
+                float along = dot(rel, dir), across = dot(rel, vec2(-dir.y, dir.x));
+                float len = 0.36 * (1.0 - fk / 30.0);
+                if (along > 0.0 && along < len && abs(across) < 0.012) alpha = 1.0;
+            }
         } else {                      // grama
             alpha = step(abs(uv.x - 0.5), 0.5 * (1.0 - uv.y * 0.9) + 0.02);
         }

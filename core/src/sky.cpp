@@ -189,15 +189,15 @@ namespace girassol::gfx {
 ContinentalTier continentalTierForRam(double ramGb, bool throttled) {
     ContinentalTier t;
     if (ramGb < 6.0) {          // 4 GB — ex.: Moto G62 5G / Adreno 619
-        t.name = "4 GB"; t.maxLodLevel = 13; t.meshStride = 2; t.lodRange = 1.3; t.instanceBudget = 65000; t.volumetricSteps = 28; t.pomSteps = 6;
+        t.name = "4 GB"; t.maxLodLevel = 13; t.meshStride = 2; t.lodRange = 1.15; t.instanceBudget = 65000; t.volumetricSteps = 28; t.pomSteps = 6;
         t.shadowMapSize = 1024; t.shadowCascades = 2; t.ssr = false; t.gtao = false; t.contactShadows = false; t.dynResMin = 0.60f; t.dynResMax = 0.85f;
-        t.treeNear = 60.0f; t.treeFar = 350.0f; t.grassRadius = 60.0f; t.bladesPerPatch = 120;
+        t.treeNear = 60.0f; t.treeFar = 350.0f; t.grassRadius = 60.0f; t.bladesPerPatch = 120; t.maxNodes = 280;
     } else if (ramGb < 11.0) {  // 8 GB — Exynos/Mali
-        t.name = "8 GB"; t.maxLodLevel = 14; t.meshStride = 1; t.lodRange = 1.6; t.instanceBudget = 260000; t.volumetricSteps = 56; t.pomSteps = 16;
+        t.name = "8 GB"; t.maxLodLevel = 14; t.meshStride = 1; t.lodRange = 1.25; t.maxNodes = 420; t.instanceBudget = 260000; t.volumetricSteps = 56; t.pomSteps = 16;
         t.shadowMapSize = 2048; t.shadowCascades = 3; t.ssr = true; t.gtao = true; t.contactShadows = false; t.dynResMin = 0.80f; t.dynResMax = 1.0f;
         t.treeNear = 140.0f; t.treeFar = 700.0f; t.grassRadius = 140.0f; t.bladesPerPatch = 260;
     } else {                    // 12 GB+ — Dimensity/Immortalis
-        t.name = "12 GB+"; t.maxLodLevel = 15; t.meshStride = 1; t.lodRange = 2.0; t.instanceBudget = 850000; t.volumetricSteps = 96; t.pomSteps = 32;
+        t.name = "12 GB+"; t.maxLodLevel = 15; t.meshStride = 1; t.lodRange = 1.5; t.maxNodes = 600; t.instanceBudget = 850000; t.volumetricSteps = 96; t.pomSteps = 32;
         t.shadowMapSize = 4096; t.shadowCascades = 4; t.ssr = true; t.gtao = true; t.contactShadows = true; t.dynResMin = 0.95f; t.dynResMax = 1.0f;
         t.treeNear = 250.0f; t.treeFar = 1200.0f; t.grassRadius = 140.0f; t.bladesPerPatch = 420;
     }
