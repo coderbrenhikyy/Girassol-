@@ -31,7 +31,7 @@ if(GIRASSOL_BUILD_TESTS)
                  tests/test_romance.cpp tests/test_immunity.cpp tests/test_perception_voice.cpp tests/test_lote2_integration.cpp
                  tests/test_lote3_science.cpp tests/test_lote3_integrity.cpp tests/test_lote3_cognition.cpp
                  tests/test_lote3_integration.cpp tests/test_lote3_fechamento.cpp tests/test_lote4_world3d.cpp tests/test_lote4_giraos.cpp
-                 tests/test_fase_a_validacao.cpp tests/test_fase_a2_detmath.cpp tests/test_sky.cpp tests/test_japan_world.cpp tests/test_mesoscale.cpp)
+                 tests/test_fase_a_validacao.cpp tests/test_fase_a2_detmath.cpp tests/test_sky.cpp tests/test_japan_world.cpp tests/test_mesoscale.cpp tests/test_botanical_physics.cpp)
   target_link_libraries(girassol_tests PRIVATE girassol_core)
   target_compile_options(girassol_tests PRIVATE ${GIRASSOL_WARN})
   add_test(NAME girassol_tests COMMAND girassol_tests)
