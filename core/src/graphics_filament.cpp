@@ -37,6 +37,7 @@
 #include <filament/View.h>
 #include <filament/Viewport.h>
 #include <math/mat4.h>
+#include <math/half.h>
 #include <math/vec3.h>
 #include <utils/EntityManager.h>
 
@@ -944,18 +945,25 @@ private:
     }
 
     // ───────────── Céu, IBL, névoa, sol (realismo) ─────────────
-    /// Cubemap RGB float → Texture R11F_G11F_B10F com cadeia de mips calculada na CPU (média 2×2). Evita generateMipmaps,
+    /// Cubemap RGB float → Texture RGBA16F com cadeia de mips calculada na CPU (média 2×2). Evita generateMipmaps,
     /// que exige formato renderável (R11F_G11F_B10F não é renderável no OpenGL ES 3.0 sem extensões).
     template <int N> static Texture* makeCube(Engine& e, int size, int levels, const std::vector<float>& rgb) {
+        // RGBA16F com dados half já convertidos na CPU: o upload é cópia direta. (RGB float → R11F_G11F_B10F obrigava o
+        // backend a converter o formato no upload; dependendo da ordem de alocação dos buffers de staging o cubemap
+        // chegava corrompido e o IBL saturava a cena inteira em branco — reproduzido no Vulkan.)
         Texture* t = Texture::Builder().width(static_cast<uint32_t>(size)).height(static_cast<uint32_t>(size)).levels(static_cast<uint8_t>(levels))
-                         .format(Texture::InternalFormat::R11F_G11F_B10F).sampler(Texture::Sampler::SAMPLER_CUBEMAP).usage(Texture::Usage::DEFAULT).build(e);
+                         .format(Texture::InternalFormat::RGBA16F).sampler(Texture::Sampler::SAMPLER_CUBEMAP).usage(Texture::Usage::DEFAULT).build(e);
         if (!t) return nullptr;
         std::vector<float> cur = rgb;
         int sz = size;
         for (int level = 0; level < levels; ++level) {
-            auto* heap = new std::vector<float>(cur);
-            Texture::PixelBufferDescriptor pb(heap->data(), heap->size() * sizeof(float), Texture::Format::RGB, Texture::Type::FLOAT,
-                [](void*, size_t, void* user) { delete static_cast<std::vector<float>*>(user); }, heap);
+            auto* heap = new std::vector<math::half>(cur.size() / 3U * 4U);
+            for (std::size_t k = 0, n = cur.size() / 3U; k < n; ++k) {
+                (*heap)[k * 4 + 0] = math::half(std::min(cur[k * 3 + 0], 60000.0f)); (*heap)[k * 4 + 1] = math::half(std::min(cur[k * 3 + 1], 60000.0f));
+                (*heap)[k * 4 + 2] = math::half(std::min(cur[k * 3 + 2], 60000.0f)); (*heap)[k * 4 + 3] = math::half(1.0f);
+            }
+            Texture::PixelBufferDescriptor pb(heap->data(), heap->size() * sizeof(math::half), Texture::Format::RGBA, Texture::Type::HALF,
+                [](void*, size_t, void* user) { delete static_cast<std::vector<math::half>*>(user); }, heap);
             t->setImage(e, static_cast<size_t>(level), 0, 0, 0, static_cast<uint32_t>(sz), static_cast<uint32_t>(sz), 6, std::move(pb));
             if (level + 1 >= levels || sz <= 1) break;
             const int ns = sz / 2;

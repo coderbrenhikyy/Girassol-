@@ -36,7 +36,8 @@ add_library(girassol_core STATIC
   ${GIRASSOL_CORE_DIR}/src/japan_world.cpp
   ${GIRASSOL_CORE_DIR}/src/mesoscale_weather.cpp
   ${GIRASSOL_CORE_DIR}/src/botanical_system.cpp
-  ${GIRASSOL_CORE_DIR}/src/local_physics.cpp)
+  ${GIRASSOL_CORE_DIR}/src/local_physics.cpp
+  ${GIRASSOL_CORE_DIR}/src/astronomy.cpp)
 target_include_directories(girassol_core PUBLIC ${GIRASSOL_CORE_DIR}/include)
 target_compile_features(girassol_core PUBLIC cxx_std_20)
 # Determinismo bit a bit ARM64 x x86-64: proíbe fusão FMA (vale também no build Android, que reutiliza este arquivo)

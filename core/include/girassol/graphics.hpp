@@ -134,6 +134,10 @@ struct FrameData {
     float windMs = 2.0f;
     float dayOfYear = 15.0f;
     float latitudeDeg = -22.9f;
+    double julianDay = 0;              // instante absoluto (UT) para Sol, Lua, estrelas e marés; 0 = usar hora/dia simples
+    double longitudeDeg = -43.2;       // leste positivo
+    bool mirrorNS = false;             // mundo com −Z = sul verdadeiro (continente espelhado no hemisfério sul)
+    double tideM = 0;                  // maré costeira (nível do mar relativo) [m]
     float snowLine = 1e9f;             // elevação [m] acima da qual o terreno recebe neve (1e9 = nunca)
     const ContinentalView* continental = nullptr;   // se presente, renderiza o mundo continental (Japão)
 };
@@ -152,14 +156,38 @@ struct ContinentalStats {
 struct Vec3f { float x = 0, y = 0, z = 0; };
 struct SkySample { float r = 0, g = 0, b = 0; };
 struct SunState {
-    Vec3f dir;            // vetor unitário PARA o sol (y = cima, x = leste, z = sul)
-    float elevation = 0;  // sin(altitude) ∈ [-1,1]
+    Vec3f dir;            // vetor unitário PARA a fonte de luz direta (sol de dia; lua ou zênite à noite)
+    float elevation = 0;  // sin(altitude) do SOL ∈ [-1,1] (mesmo à noite)
     float lux = 0;        // iluminância direta no solo (0 à noite)
     float r = 1, g = 1, b = 1;   // cor (temperatura) da luz
-    bool moon = false;    // true: a "luz do sol" é o luar (direção oposta, fraca)
+    bool moon = false;    // true: a luz direta é o luar (ou o céu estrelado, se a lua não está no céu)
+    // efemérides reais (sunMoonLight): direções do Sol e da Lua mesmo quando abaixo do horizonte
+    bool ephemeris = false;
+    Vec3f sunDir, moonDir;
+    float moonIllum = 0;  // fração iluminada do disco lunar
+    float moonAltDeg = -90;
 };
-/// Posição do sol para a hora local (0..24) e dia do ano; latitude em graus (negativa = sul).
+/// Posição do sol para a hora local (0..24) e dia do ano; latitude em graus (negativa = sul). Modelo simples (testes
+/// e mundo-ilha antigo); o renderizador usa sunMoonLight com efemérides de verdade.
 [[nodiscard]] SunState sunForHour(double hour, double dayOfYear, double latitudeDeg, float cloudCover);
+
+/// Pontos do céu noturno já projetados no espaço do renderizador: estrelas do catálogo, estrelas tênues e planetas,
+/// com brilho (magnitude + extinção atmosférica) e cor (B−V); matriz direção → coordenadas galácticas (Via Láctea).
+struct SkyPoint { Vec3f dir; float r = 0, g = 0, b = 0; };
+struct SkyAstro {
+    bool valid = false;
+    std::vector<SkyPoint> points;
+    float toGalactic[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};   // linhas: (x_g, y_g, z_g) a partir da direção (x, y, z)
+    Vec3f lmc, smc, coalsack;                            // Nuvens de Magalhães e Saco de Carvão
+    float milkyWayGain = 0;                              // 0 (dia/luar forte) … 1 (céu escuro)
+    float limitingMag = 6.5f;
+    bool splatPoints = true;                             // false: estrelas desenhadas como sprites (renderizador continental)
+};
+/// Sol e luar físicos para um instante (dia juliano UT), latitude/longitude e cobertura de nuvens.
+/// `mirrorNS`: o eixo −Z do mundo aponta para o sul verdadeiro (continente no hemisfério sul).
+[[nodiscard]] SunState sunMoonLight(double jdUT, double latDeg, double lonDeg, float cloudCover, bool mirrorNS);
+/// Céu noturno (estrelas, planetas, Via Láctea) para o instante e o observador.
+[[nodiscard]] SkyAstro buildSkyAstro(double jdUT, double latDeg, double lonDeg, bool mirrorNS);
 /// Radiância do céu na direção d (unitária) — gradiente Rayleigh/Mie simplificado, crepúsculo, nuvens, estrelas.
 [[nodiscard]] SkySample skyRadiance(Vec3f d, const SunState& sun, float cloudCover, float humidity);
 /// Transmitância de Beer–Lambert da água (mesmos coeficientes de girassol_ocean_lake.mat, m⁻¹: R 0,45, G 0,065, B 0,028)
@@ -169,7 +197,8 @@ struct SunState {
 [[nodiscard]] SkySample skyHorizon(const SunState& sun, float cloudCover, float humidity);
 /// Cubemap RGB float de lado `size` (6 faces consecutivas, ordem +X −X +Y −Y +Z −Z, convenção OpenGL).
 /// `irradiance`=true devolve a convolução com o lóbulo de cosseno (iluminação difusa ambiente, E/π).
-[[nodiscard]] std::vector<float> skyCubemap(int size, const SunState& sun, float cloudCover, float humidity, bool irradiance);
+[[nodiscard]] std::vector<float> skyCubemap(int size, const SunState& sun, float cloudCover, float humidity, bool irradiance,
+                                            const SkyAstro* astro = nullptr);
 
 class IRenderBackend {
 public:

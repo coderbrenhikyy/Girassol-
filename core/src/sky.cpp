@@ -2,6 +2,7 @@
 // RGB linear relativo (1.0 ≈ céu azul de meio-dia). Gradiente Rayleigh/Mie simplificado, crepúsculo, nuvens, sol,
 // lua e estrelas. Sem estado e sem alocação além dos vetores devolvidos.
 #include "girassol/graphics.hpp"
+#include "girassol/GirassolAstronomy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -53,7 +54,15 @@ SunState sunForHour(double hour, double dayOfYear, double latitudeDeg, float clo
 }
 
 namespace {
-inline Vec3f sunDirection(const SunState& s) { return s.moon ? Vec3f{-s.dir.x, -s.dir.y, -s.dir.z} : s.dir; }
+inline Vec3f sunDirection(const SunState& s) { return s.ephemeris ? s.sunDir : (s.moon ? Vec3f{-s.dir.x, -s.dir.y, -s.dir.z} : s.dir); }
+// densidade da camada de cúmulos na direção d (mesma fórmula do skyRadiance: estrelas e Via Láctea somem atrás dela)
+float cloudLayerDensity(Vec3f d, float cc) {
+    if (d.y <= 0.0f || cc <= 0.02f) return 0.0f;
+    const float k2 = 1.0f / (d.y + 0.06f);
+    const float n = cloudFbm(d.x * k2 * 1.6f + 31.0f, d.z * k2 * 1.6f + 17.0f);
+    const float cover = 0.25f + 0.65f * cc;
+    return std::clamp(sstep(1.0f - cover - 0.12f, 1.0f - cover + 0.18f, n) * sstep(0.0f, 0.18f, d.y) * (0.75f + 0.25f * cc), 0.0f, 1.0f);
+}
 inline float sunElev(const SunState& s) { return s.elevation; }   // altitude (seno) do SOL, mesmo abaixo do horizonte
 }
 
@@ -91,7 +100,16 @@ SkySample skyRadiance(Vec3f d, const SunState& sun, float cloudCover, float humi
         c.r += disc * vis * sun.r; c.g += disc * vis * std::min(sun.g + 0.04f, 1.0f); c.b += disc * vis * std::min(sun.b + 0.08f, 1.0f);
     }
     const float nightF = 1.0f - sstep(-0.18f, 0.02f, el);
-    if (nightF > 0.01f) {
+    if (sun.ephemeris) {
+        // Lua real: disco (para os reflexos/IBL; o disco nítido é um billboard no renderizador) e halo de espalhamento
+        if (sun.moonAltDeg > -1.5f && sun.moonIllum > 0.005f) {
+            const float cm = d.x * sun.moonDir.x + d.y * sun.moonDir.y + d.z * sun.moonDir.z;
+            const float mvis = (1.0f - 0.9f * cc);
+            const float disc = spow(cm, 26000.0f) * 2.2f * sun.moonIllum;
+            const float halo = (spow(cm, 900.0f) * 0.05f + spow(cm, 40.0f) * 0.004f * (0.5f + std::clamp(humidity, 0.0f, 1.0f))) * sun.moonIllum * nightF;
+            c.r += (disc + halo) * mvis * 0.95f; c.g += (disc + halo) * mvis; c.b += (disc + halo) * mvis * 1.06f;
+        }
+    } else if (nightF > 0.01f) {
         const float moon = nightF * (1.0f - cc) * spow(-cosS, 1400.0f) * 3.0f;
         c.r += moon; c.g += moon * 1.03f; c.b += moon * 1.1f;
         const auto qx = static_cast<std::int32_t>(std::floor(d.x * 90.0f)), qy = static_cast<std::int32_t>(std::floor(d.y * 90.0f)),
@@ -143,7 +161,7 @@ Vec3f faceDir(int face, float u, float v) {   // u,v ∈ [-1,1]; v cresce para b
 }
 }
 
-std::vector<float> skyCubemap(int size, const SunState& sun, float cloudCover, float humidity, bool irradiance) {
+std::vector<float> skyCubemap(int size, const SunState& sun, float cloudCover, float humidity, bool irradiance, const SkyAstro* astro) {
     size = std::clamp(size, 2, 256);
     std::vector<float> out(static_cast<std::size_t>(6) * static_cast<std::size_t>(size) * static_cast<std::size_t>(size) * 3U);
     std::vector<Vec3f> dirs; std::vector<SkySample> rad;
@@ -160,6 +178,9 @@ std::vector<float> skyCubemap(int size, const SunState& sun, float cloudCover, f
             rad.push_back(s);
         }
     }
+    const float nightF = 1.0f - sstep(-0.18f, 0.02f, sun.elevation);
+    const bool mwOn = astro && astro->valid && !irradiance && nightF > 0.01f && astro->milkyWayGain > 0.01f;
+    const float mwGain = mwOn ? nightF * astro->milkyWayGain : 0.0f;
     std::size_t o = 0;
     for (int face = 0; face < 6; ++face)
         for (int y = 0; y < size; ++y)
@@ -168,7 +189,19 @@ std::vector<float> skyCubemap(int size, const SunState& sun, float cloudCover, f
                 const float v = 2.0f * (static_cast<float>(y) + 0.5f) / static_cast<float>(size) - 1.0f;
                 const Vec3f d = faceDir(face, u, v);
                 if (!irradiance) {
-                    const SkySample s = skyRadiance(d, sun, cloudCover, humidity);
+                    SkySample s = skyRadiance(d, sun, cloudCover, humidity);
+                    if (mwOn && d.y > -0.05f) {   // Via Láctea + Nuvens de Magalhães (céu escuro, atrás das nuvens)
+                        const float* M = astro->toGalactic;
+                        const float gx = M[0] * d.x + M[1] * d.y + M[2] * d.z, gy = M[3] * d.x + M[4] * d.y + M[5] * d.z, gz = M[6] * d.x + M[7] * d.y + M[8] * d.z;
+                        const double l = std::atan2(static_cast<double>(gy), static_cast<double>(gx)) * 57.29577951308232;
+                        const double b = std::asin(std::clamp(static_cast<double>(gz), -1.0, 1.0)) * 57.29577951308232;
+                        float mw = static_cast<float>(astro::milkyWayDisk(l, b));
+                        auto near = [&](Vec3f c, float rDeg) { const float k = d.x * c.x + d.y * c.y + d.z * c.z; const float ang = std::acos(std::clamp(k, -1.0f, 1.0f)) * 57.29578f; return std::exp(-(ang / rDeg) * (ang / rDeg)); };
+                        mw *= 1.0f - 0.75f * near(astro->coalsack, 3.2f);
+                        mw += 0.55f * near(astro->lmc, 4.2f) + 0.32f * near(astro->smc, 2.2f);
+                        const float k = mw * mwGain * (1.0f - cloudLayerDensity(d, cloudCover)) * sstep(-0.05f, 0.12f, d.y);
+                        s.r += k * 0.026f; s.g += k * 0.025f; s.b += k * 0.024f;
+                    }
                     out[o++] = s.r; out[o++] = s.g; out[o++] = s.b;
                 } else {
                     double ar = 0, ag = 0, ab = 0, wsum = 0;
@@ -181,7 +214,106 @@ std::vector<float> skyCubemap(int size, const SunState& sun, float cloudCover, f
                     out[o++] = static_cast<float>(ar * inv); out[o++] = static_cast<float>(ag * inv); out[o++] = static_cast<float>(ab * inv);
                 }
             }
+    // estrelas e planetas: cada ponto é espalhado (bilinear, fluxo conservado) nos 4 texels vizinhos da sua face
+    if (astro && astro->valid && astro->splatPoints && !irradiance && nightF > 0.01f) {
+        for (const SkyPoint& p : astro->points) {
+            const Vec3f d = p.dir;
+            if (d.y < -0.02f) continue;
+            const float att = nightF * (1.0f - cloudLayerDensity(d, cloudCover)) * sstep(-0.02f, 0.03f, d.y);
+            if (att <= 0.001f) continue;
+            const float ax = std::fabs(d.x), ay = std::fabs(d.y), az = std::fabs(d.z);
+            int face; float u, v;
+            if (ax >= ay && ax >= az) { face = d.x > 0 ? 0 : 1; u = d.x > 0 ? -d.z / ax : d.z / ax; v = -d.y / ax; }
+            else if (ay >= az) { face = d.y > 0 ? 2 : 3; u = d.x / ay; v = d.y > 0 ? d.z / ay : -d.z / ay; }
+            else { face = d.z > 0 ? 4 : 5; u = d.z > 0 ? d.x / az : -d.x / az; v = -d.y / az; }
+            const float fx = (u + 1.0f) * 0.5f * static_cast<float>(size) - 0.5f, fy = (v + 1.0f) * 0.5f * static_cast<float>(size) - 0.5f;
+            const int x0 = static_cast<int>(std::floor(fx)), y0 = static_cast<int>(std::floor(fy));
+            const float tx = fx - static_cast<float>(x0), ty = fy - static_cast<float>(y0);
+            for (int j = 0; j < 2; ++j) for (int i = 0; i < 2; ++i) {
+                const int xx = std::clamp(x0 + i, 0, size - 1), yy = std::clamp(y0 + j, 0, size - 1);
+                const float w = (i ? tx : 1.0f - tx) * (j ? ty : 1.0f - ty) * att;
+                const std::size_t k = ((static_cast<std::size_t>(face) * static_cast<std::size_t>(size) + static_cast<std::size_t>(yy)) * static_cast<std::size_t>(size) + static_cast<std::size_t>(xx)) * 3U;
+                out[k] += p.r * w; out[k + 1] += p.g * w; out[k + 2] += p.b * w;
+            }
+        }
+    }
     return out;
+}
+
+SunState sunMoonLight(double jdUT, double latDeg, double lonDeg, float cloudCover, bool mirrorNS) {
+    const astro::SkyNow k = astro::skyNow(jdUT, latDeg, lonDeg);
+    SunState s;
+    s.ephemeris = true;
+    auto toV = [&](const astro::Hz& h) { const astro::V3 v = astro::dirFromHz(h.az, h.alt, mirrorNS); return Vec3f{static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z)}; };
+    s.sunDir = toV(k.sun);
+    s.moonDir = toV(k.moon);
+    s.moonIllum = static_cast<float>(k.phase.illuminated);
+    s.moonAltDeg = static_cast<float>(k.moon.alt);
+    s.elevation = s.sunDir.y;
+    const float cc = std::clamp(cloudCover, 0.0f, 1.0f);
+    if (k.sun.alt > -1.5) {
+        const astro::SunLight sl = astro::sunLight(k.sun.alt);
+        s.dir = s.sunDir;
+        s.r = sl.r; s.g = sl.g; s.b = sl.b;
+        s.lux = static_cast<float>(sl.dniLux) * (1.0f - 0.8f * cc) * sstep(-1.5f, 1.0f, static_cast<float>(k.sun.alt));
+    } else {
+        // noite: luar proporcional à iluminância real (fase + distância + extinção), na escala de exposição noturna do
+        // app (lua cheia alta ≈ 1800); sem lua no céu, luz das estrelas/airglow (~1/200 da lua cheia), vinda do zênite
+        s.moon = true;
+        s.r = 0.55f; s.g = 0.66f; s.b = 1.0f;
+        if (k.moon.alt > 0.0) {
+            s.dir = s.moonDir;
+            s.lux = static_cast<float>(1800.0 * std::min(k.moonLuxGround / 0.26, 1.3)) * (1.0f - 0.7f * cc) + 10.0f;
+        } else {
+            s.dir = Vec3f{0.0f, 1.0f, 0.0f};
+            s.lux = 10.0f * (1.0f - 0.5f * cc);
+        }
+    }
+    return s;
+}
+
+SkyAstro buildSkyAstro(double jdUT, double latDeg, double lonDeg, bool mirrorNS) {
+    SkyAstro a;
+    const astro::SkyNow k = astro::skyNow(jdUT, latDeg, lonDeg);
+    a.valid = true;
+    a.limitingMag = static_cast<float>(k.limitingMag);
+    a.milkyWayGain = std::clamp((a.limitingMag - 3.8f) / 2.7f, 0.0f, 1.0f);
+    const double jdTT = jdUT + astro::kDeltaTSeconds / 86400.0;
+    auto toV = [&](const astro::Hz& h) { const astro::V3 v = astro::dirFromHz(h.az, h.alt, mirrorNS); return Vec3f{static_cast<float>(v.x), static_cast<float>(v.y), static_cast<float>(v.z)}; };
+    auto addPoint = [&](double ra, double dec, double vmag, float cr, float cg, float cb, bool precess) {
+        const astro::Eq e = precess ? astro::precessFromJ2000(ra, dec, jdTT) : astro::Eq{ra, dec, 0.0};
+        const astro::Hz h = astro::horizontal(astro::Eq{e.ra, e.dec, 0.0}, jdUT, latDeg, lonDeg, true);
+        if (h.alt < -1.0) return;
+        const double X = astro::sunLight(std::max(h.alt, 0.0)).airmass;
+        const double m = vmag + 0.25 * X;                                  // extinção: 0,25 mag por massa de ar
+        if (m > a.limitingMag + 0.5) return;
+        const float fade = sstep(a.limitingMag + 0.5f, a.limitingMag - 0.5f, static_cast<float>(m));
+        const float flux = static_cast<float>(std::pow(10.0, -0.4 * m)) * 0.55f * fade;   // V = 0 → ~0,55 no texel
+        a.points.push_back(SkyPoint{toV(h), cr * flux, cg * flux, cb * flux});
+    };
+    for (const auto* list : {&astro::brightStars(), &astro::faintStars()})
+        for (const auto& st : *list) {
+            float r, g, b; astro::bvToRgb(st.bv, r, g, b);
+            // o olho vê as cores das estrelas bem dessaturadas
+            addPoint(st.raDeg, st.decDeg, st.vmag, mixf(1.0f, r, 0.55f), mixf(1.0f, g, 0.55f), mixf(1.0f, b, 0.55f), true);
+        }
+    for (const auto& p : astro::planets(jdUT)) addPoint(p.eq.ra, p.eq.dec, p.magnitude, p.r, p.g, p.b, false);
+    // direção do renderizador → ENU → equatorial de data → galáctico (J2000; a precessão de ~0,4° é desprezível aqui)
+    const double ph = latDeg * astro::kDeg, L = k.lstDeg * astro::kDeg, sz = mirrorNS ? 1.0 : -1.0;
+    const double E[3][3] = {{-std::sin(L), -std::sin(ph) * std::cos(L), std::cos(ph) * std::cos(L)},
+                            {std::cos(L), -std::sin(ph) * std::sin(L), std::cos(ph) * std::sin(L)},
+                            {0.0, std::cos(ph), std::sin(ph)}};
+    const double F[3][3] = {{1, 0, 0}, {0, 0, sz}, {0, 1, 0}};   // (x, y, z) → (leste, norte, cima)
+    const double G[3][3] = {{-0.0548755604, -0.8734370902, -0.4838350155},
+                            {0.4941094279, -0.4448296300, 0.7469822445},
+                            {-0.8676661490, -0.1980763734, 0.4559837762}};
+    double EF[3][3], M[3][3];
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { EF[i][j] = 0; for (int q = 0; q < 3; ++q) EF[i][j] += E[i][q] * F[q][j]; }
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { M[i][j] = 0; for (int q = 0; q < 3; ++q) M[i][j] += G[i][q] * EF[q][j]; }
+    for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) a.toGalactic[i * 3 + j] = static_cast<float>(M[i][j]);
+    auto dirOf = [&](double ra, double dec) { return toV(astro::horizontal(astro::Eq{ra, dec, 0.0}, jdUT, latDeg, lonDeg, false)); };
+    a.lmc = dirOf(80.9, -69.76); a.smc = dirOf(13.2, -72.8); a.coalsack = dirOf(192.8, -62.8);
+    return a;
 }
 } // namespace girassol::gfx
 

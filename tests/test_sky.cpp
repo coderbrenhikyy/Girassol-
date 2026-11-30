@@ -140,3 +140,45 @@ TEST(perfis_4_8_12_gb_conforme_especificacao) {
     const ContinentalTier hot = continentalTierForRam(16.0, true);
     CHECK(hot.volumetricSteps < c.volumetricSteps && hot.instanceBudget < c.instanceBudget);
 }
+
+// ───── céu real (efemérides): estrelas, Via Láctea, Lua
+#include "girassol/GirassolAstronomy.hpp"
+#include <chrono>
+TEST(ceu_real_estrelas_via_lactea_e_luar_por_fase) {
+    using namespace girassol;
+    // Rio, noite de inverno (15/07/2026, 01h local = 04h UT): centro galáctico alto no céu
+    const double jd = astro::julianDay(2026, 7, 15.0 + 4.0 / 24.0);
+    const SkyAstro a = buildSkyAstro(jd, -22.9, -43.2, false);
+    const astro::Hz gc = astro::horizontal(astro::precessFromJ2000(266.405, -28.936, jd), jd, -22.9, -43.2, false);
+    const astro::V3 d = astro::dirFromHz(gc.az, gc.alt, false);
+    const float* M = a.toGalactic;
+    const double gx = M[0] * d.x + M[1] * d.y + M[2] * d.z, gy = M[3] * d.x + M[4] * d.y + M[5] * d.z, gz = M[6] * d.x + M[7] * d.y + M[8] * d.z;
+    const double l = std::atan2(gy, gx) * 57.2957795, b = std::asin(gz) * 57.2957795;
+    std::printf("    centro galáctico a %.1f° de altura → (l, b) = (%.2f°, %.2f°) · %zu pontos visíveis · mag. limite %.1f\n", gc.alt, l, b, a.points.size(), a.limitingMag);
+    CHECK(gc.alt > 50.0);
+    CHECK(std::fabs(l) < 1.0 && std::fabs(b) < 1.0);
+    CHECK(a.points.size() > 300u);
+    // ao meio-dia quase nada aparece (só Vênus/Júpiter, se estiverem no céu)
+    CHECK(buildSkyAstro(jd + 0.5, -22.9, -43.2, false).points.size() < 6u);
+    // luar: lua cheia alta ilumina muito mais que um quarto; lua nova/abaixo do horizonte deixa só a luz das estrelas
+    const SunState cheia = sunMoonLight(astro::julianDay(2024, 1, 26.0 + 3.0 / 24.0), -22.9, -43.2, 0.0f, false);   // ~meia-noite local após a cheia
+    const SunState nova = sunMoonLight(astro::julianDay(2024, 1, 11.0 + 3.0 / 24.0), -22.9, -43.2, 0.0f, false);
+    std::printf("    luar: cheia %.0f (lua a %.0f°) · nova %.0f (escala noturna do app)\n", cheia.lux, cheia.moonAltDeg, nova.lux);
+    CHECK(cheia.moon && cheia.moonAltDeg > 30.0f && cheia.lux > 1000.0f);
+    CHECK(nova.lux < 30.0f);
+    // custo do cubemap noturno de 256² com estrelas e Via Láctea
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto cube = skyCubemap(256, sunMoonLight(jd, -22.9, -43.2, 0.2f, false), 0.2f, 0.6f, false, &a);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    double mx = 0; for (float v : cube) mx = std::max(mx, static_cast<double>(v));
+    std::printf("    cubemap 6×256² noturno: %.0f ms, pico %.2f\n", ms, mx);
+    CHECK(cube.size() == 6u * 256u * 256u * 3u);
+    CHECK(mx > 0.1);   // estrelas brilhantes visíveis (espalhadas nos texels)
+    // Via Láctea: com estrelas como sprites, o cubemap ainda leva a faixa difusa — mais clara no centro galáctico que no polo
+    SkyAstro semPontos = a; semPontos.splatPoints = false;
+    const SunState noite = sunMoonLight(jd, -22.9, -43.2, 0.0f, false);
+    const auto c0 = skyCubemap(64, noite, 0.0f, 0.5f, false, nullptr), c1 = skyCubemap(64, noite, 0.0f, 0.5f, false, &semPontos);
+    double ganho = 0; for (std::size_t i = 0; i < c0.size(); ++i) ganho = std::max(ganho, static_cast<double>(c1[i] - c0[i]));
+    std::printf("    Via Láctea no cubemap: acréscimo máximo %.4f (céu noturno de fundo ~0,005–0,02)\n", ganho);
+    CHECK(ganho > 0.01 && ganho < 0.2);
+}
