@@ -144,6 +144,11 @@ private:
     bool contEnabled_ = true;
     std::chrono::steady_clock::time_point contLast_{};
     double contAnim_ = 0, contAnimFreeze_ = -1;
+    /// Dia juliano (UT) do relógio do mundo: hora local média no meridiano `refLonDeg`; o mundo começa em 2026, no dia
+    /// `startDayOfYear` às 0h. Usa a fração de hora acumulada (céu contínuo entre os ticks).
+    [[nodiscard]] double julianDayUTLocked(double refLonDeg) const noexcept;
+    static constexpr double kIslandLonDeg = -43.2;    // mundo-ilha: Rio de Janeiro
+    static constexpr double kContRefLonDeg = -45.0;   // continente: meridiano de referência do relógio (UTC−3)
     std::string gpuRenderer_;
     std::unordered_map<std::uint32_t, std::size_t> scarProgress_;
     std::uint64_t dropletSeed_ = 0;

@@ -1,0 +1,54 @@
+// Projeto Girassol — girassol_stars.mat
+// Estrelas e planetas como sprites de ~1,5 pixel (o cubemap do céu fica só com a Via Láctea difusa). Posições já em
+// coordenadas do renderizador (direção × raio da esfera celeste, além do corte da névoa). COLOR = cor × brilho
+// perceptual; UV0 = canto do sprite (±1); CUSTOM0.x = semente da cintilação, .y = cintilação (cresce no horizonte).
+material {
+    name : GirassolStars,
+    shadingModel : unlit,
+    blending : add,
+    depthWrite : false,
+    doubleSided : true,
+    requires : [ uv0, color, custom0 ],
+    parameters : [
+        { type : float, name : pixAngle },     // ângulo de um pixel no centro da tela [rad]
+        { type : float, name : timeSec },
+        { type : float, name : gain }          // 0 de dia … 1 à noite (escala do céu)
+    ],
+    variables : [ starUv, starInfo ]
+}
+
+vertex {
+    void materialVertex(inout MaterialVertexInputs material) {
+        vec3 p = getPosition().xyz;
+        float R = length(p);
+        vec3 dir = p / max(R, 1.0);
+        vec3 ref = abs(dir.y) > 0.98 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
+        vec3 right = normalize(cross(dir, ref));
+        vec3 up = cross(right, dir);
+        vec4 c = mesh_color;
+        float lum = max(c.r, max(c.g, c.b));
+        // estrelas muito brilhantes ganham um halo maior (como no olho e na câmera)
+        float px = 1.3 + 2.2 * sqrt(clamp(lum - 0.2, 0.0, 6.0));   // meia-largura do sprite em pixels
+        material.worldPosition.xyz = p + (right * mesh_uv0.x + up * mesh_uv0.y) * (R * materialParams.pixAngle * px);
+        material.starUv = vec4(mesh_uv0, mesh_custom0.x, px);       // canto, semente da cintilação, meia-largura [px]
+        material.starInfo = vec4(c.rgb, mesh_custom0.y);            // cor × brilho e intensidade da cintilação
+    }
+}
+
+fragment {
+    void material(inout MaterialInputs material) {
+        prepareMaterial(material);
+        vec2 uv = variable_starUv.xy;
+        float px = variable_starUv.w;
+        float d2 = dot(uv, uv) * px * px;                          // distância ao centro em pixels²
+        // núcleo de ~0,6 px (σ) e halo suave só nas estrelas brilhantes; zero na borda do sprite (sem quadrados)
+        float core = exp(-d2 / 0.72) + 0.10 * exp(-d2 / (0.35 * px * px)) * step(1.6, px);
+        core *= 1.0 - smoothstep(0.75, 1.0, dot(uv, uv));
+        // cintilação: turbulência atmosférica, mais forte perto do horizonte
+        float seed = variable_starUv.z;
+        float tw = 1.0 + variable_starInfo.w * 0.45 * sin(materialParams.timeSec * (9.0 + 7.0 * seed) + seed * 40.0)
+                       * sin(materialParams.timeSec * (3.1 + 2.3 * seed) + seed * 17.0);
+        vec3 col = variable_starInfo.rgb * core * tw * materialParams.gain * 4000.0;
+        material.baseColor = vec4(col, 0.0);
+    }
+}

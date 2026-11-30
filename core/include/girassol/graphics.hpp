@@ -45,6 +45,9 @@ struct ContinentalView {
     double yaw = 0, pitch = 0;             // rad (yaw 0 = norte, positivo para leste)
     double timeSec = 0;                    // tempo de animação (ondas, vento)
     ContinentalTier tier;
+    double latDeg = -27.0, lonDeg = -45.0; // posição geográfica da câmera (hemisfério sul: o mundo é espelhado N–S)
+    bool mirrorNS = true;                  // −Z do renderizador = sul verdadeiro
+    double tideM = 0;                      // maré costeira no instante [m]
 };
 
 enum class SocVendor : std::uint8_t { Desconhecido = 0, Snapdragon, Exynos, MediaTek, Tensor, Unisoc, Kirin };
@@ -149,6 +152,8 @@ struct ContinentalStats {
     int rocks = 0;                                       // matacões instanciados (margens, tálus, lava)
     double lightning = 0, lightningRatePerMin = 0;       // brilho do relâmpago no quadro e taxa das tempestades visíveis
     bool lightningCloudToGround = false;
+    int stars = 0;                                       // estrelas/planetas desenhados como sprites
+    bool moonVisible = false;
 };
 
 /// Modelo de céu procedural (RGB linear relativo: 1.0 ≈ céu azul claro de meio-dia) — compartilhado por Filament
@@ -166,6 +171,7 @@ struct SunState {
     Vec3f sunDir, moonDir;
     float moonIllum = 0;  // fração iluminada do disco lunar
     float moonAltDeg = -90;
+    float moonSemiDeg = 0.259f;   // semidiâmetro aparente da Lua
 };
 /// Posição do sol para a hora local (0..24) e dia do ano; latitude em graus (negativa = sul). Modelo simples (testes
 /// e mundo-ilha antigo); o renderizador usa sunMoonLight com efemérides de verdade.
@@ -173,7 +179,7 @@ struct SunState {
 
 /// Pontos do céu noturno já projetados no espaço do renderizador: estrelas do catálogo, estrelas tênues e planetas,
 /// com brilho (magnitude + extinção atmosférica) e cor (B−V); matriz direção → coordenadas galácticas (Via Láctea).
-struct SkyPoint { Vec3f dir; float r = 0, g = 0, b = 0; };
+struct SkyPoint { Vec3f dir; float r = 0, g = 0, b = 0; float mag = 0; float fade = 1; float altDeg = 0; };   // cor normalizada; mag efetiva
 struct SkyAstro {
     bool valid = false;
     std::vector<SkyPoint> points;
@@ -183,6 +189,8 @@ struct SkyAstro {
     float limitingMag = 6.5f;
     bool splatPoints = true;                             // false: estrelas desenhadas como sprites (renderizador continental)
 };
+/// Densidade da camada de cúmulos pintada no céu na direção d (0..1): estrelas e Lua somem atrás dela.
+[[nodiscard]] float skyCloudDensity(Vec3f d, float cloudCover);
 /// Sol e luar físicos para um instante (dia juliano UT), latitude/longitude e cobertura de nuvens.
 /// `mirrorNS`: o eixo −Z do mundo aponta para o sul verdadeiro (continente no hemisfério sul).
 [[nodiscard]] SunState sunMoonLight(double jdUT, double latDeg, double lonDeg, float cloudCover, bool mirrorNS);

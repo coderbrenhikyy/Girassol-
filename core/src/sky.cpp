@@ -70,7 +70,9 @@ SkySample skyHorizon(const SunState& sun, float cloudCover, float humidity) {
     const float el = sunElev(sun);
     const float dayF = sstep(-0.14f, 0.25f, el);
     const float twi = std::exp(-std::pow(el / 0.16f, 2.0f));
-    float r = mixf(0.012f, 0.66f, dayF), g = mixf(0.018f, 0.77f, dayF), b = mixf(0.040f, 0.92f, dayF);
+    const float moonSky = sun.ephemeris ? sstep(-2.0f, 12.0f, sun.moonAltDeg) * sun.moonIllum : 1.0f;
+    const float nk = mixf(0.22f, 1.0f, moonSky);
+    float r = mixf(0.012f * nk, 0.66f, dayF), g = mixf(0.018f * nk, 0.77f, dayF), b = mixf(0.040f * nk, 0.92f, dayF);
     const float tw = 0.75f * twi * dayF;
     r = mixf(r, 1.00f, tw); g = mixf(g, 0.52f, tw); b = mixf(b, 0.26f, tw);
     const float grey = mixf(0.02f, 0.62f, dayF);
@@ -85,7 +87,10 @@ SkySample skyRadiance(Vec3f d, const SunState& sun, float cloudCover, float humi
     const float cc = std::clamp(cloudCover, 0.0f, 1.0f);
     const SkySample hz = skyHorizon(sun, cc, humidity);
     const float grey = mixf(0.02f, 0.55f, dayF);
-    float zr = mixf(0.004f, 0.09f, dayF), zg = mixf(0.008f, 0.27f, dayF), zb = mixf(0.024f, 0.78f, dayF);
+    // noite: o azul do céu noturno é luar espalhado; sem lua o céu é quase preto (airglow esverdeado tênue)
+    const float moonSky = sun.ephemeris ? sstep(-2.0f, 12.0f, sun.moonAltDeg) * sun.moonIllum : 1.0f;
+    const float nk = mixf(0.16f, 1.0f, moonSky);
+    float zr = mixf(0.004f * nk, 0.09f, dayF), zg = mixf(0.008f * nk + 0.0006f * (1.0f - moonSky), 0.27f, dayF), zb = mixf(0.024f * nk, 0.78f, dayF);
     zr = mixf(zr, grey, cc * 0.45f); zg = mixf(zg, grey, cc * 0.45f); zb = mixf(zb, grey * 1.04f, cc * 0.45f);   // o resto da cobertura vem da camada de nuvens abaixo
     const float t = std::clamp(d.y, 0.0f, 1.0f);
     const float k = std::pow(t, 0.45f);
@@ -105,7 +110,7 @@ SkySample skyRadiance(Vec3f d, const SunState& sun, float cloudCover, float humi
         if (sun.moonAltDeg > -1.5f && sun.moonIllum > 0.005f) {
             const float cm = d.x * sun.moonDir.x + d.y * sun.moonDir.y + d.z * sun.moonDir.z;
             const float mvis = (1.0f - 0.9f * cc);
-            const float disc = spow(cm, 26000.0f) * 2.2f * sun.moonIllum;
+            const float disc = spow(cm, 26000.0f) * 0.6f * sun.moonIllum;   // só para reflexos; o disco nítido é o billboard
             const float halo = (spow(cm, 900.0f) * 0.05f + spow(cm, 40.0f) * 0.004f * (0.5f + std::clamp(humidity, 0.0f, 1.0f))) * sun.moonIllum * nightF;
             c.r += (disc + halo) * mvis * 0.95f; c.g += (disc + halo) * mvis; c.b += (disc + halo) * mvis * 1.06f;
         }
@@ -219,8 +224,9 @@ std::vector<float> skyCubemap(int size, const SunState& sun, float cloudCover, f
         for (const SkyPoint& p : astro->points) {
             const Vec3f d = p.dir;
             if (d.y < -0.02f) continue;
-            const float att = nightF * (1.0f - cloudLayerDensity(d, cloudCover)) * sstep(-0.02f, 0.03f, d.y);
-            if (att <= 0.001f) continue;
+            const float att = nightF * (1.0f - cloudLayerDensity(d, cloudCover)) * sstep(-0.02f, 0.03f, d.y)
+                            * static_cast<float>(std::pow(10.0, -0.4 * p.mag)) * 0.55f * p.fade;
+            if (att <= 1e-5f) continue;
             const float ax = std::fabs(d.x), ay = std::fabs(d.y), az = std::fabs(d.z);
             int face; float u, v;
             if (ax >= ay && ax >= az) { face = d.x > 0 ? 0 : 1; u = d.x > 0 ? -d.z / ax : d.z / ax; v = -d.y / ax; }
@@ -240,6 +246,8 @@ std::vector<float> skyCubemap(int size, const SunState& sun, float cloudCover, f
     return out;
 }
 
+float skyCloudDensity(Vec3f d, float cloudCover) { return cloudLayerDensity(d, cloudCover); }
+
 SunState sunMoonLight(double jdUT, double latDeg, double lonDeg, float cloudCover, bool mirrorNS) {
     const astro::SkyNow k = astro::skyNow(jdUT, latDeg, lonDeg);
     SunState s;
@@ -248,6 +256,7 @@ SunState sunMoonLight(double jdUT, double latDeg, double lonDeg, float cloudCove
     s.sunDir = toV(k.sun);
     s.moonDir = toV(k.moon);
     s.moonIllum = static_cast<float>(k.phase.illuminated);
+    s.moonSemiDeg = static_cast<float>(k.phase.semidiameterDeg);
     s.moonAltDeg = static_cast<float>(k.moon.alt);
     s.elevation = s.sunDir.y;
     const float cc = std::clamp(cloudCover, 0.0f, 1.0f);
@@ -288,8 +297,7 @@ SkyAstro buildSkyAstro(double jdUT, double latDeg, double lonDeg, bool mirrorNS)
         const double m = vmag + 0.25 * X;                                  // extinção: 0,25 mag por massa de ar
         if (m > a.limitingMag + 0.5) return;
         const float fade = sstep(a.limitingMag + 0.5f, a.limitingMag - 0.5f, static_cast<float>(m));
-        const float flux = static_cast<float>(std::pow(10.0, -0.4 * m)) * 0.55f * fade;   // V = 0 → ~0,55 no texel
-        a.points.push_back(SkyPoint{toV(h), cr * flux, cg * flux, cb * flux});
+        a.points.push_back(SkyPoint{toV(h), cr, cg, cb, static_cast<float>(m), fade, static_cast<float>(h.alt)});
     };
     for (const auto* list : {&astro::brightStars(), &astro::faintStars()})
         for (const auto& st : *list) {

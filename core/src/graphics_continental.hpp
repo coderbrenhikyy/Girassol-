@@ -11,6 +11,7 @@ namespace filament { class Engine; class Scene; class Camera; class View; }
 namespace girassol::gfx {
 
 struct SunState;
+struct SkyAstro;
 
 class ContinentalScene {
 public:
@@ -22,6 +23,10 @@ public:
     /// Atualiza tudo para o quadro: CDLOD, uploads da thread de trabalho, transformações RTE, vegetação instanciada,
     /// água, partículas e nuvens. A câmera do Filament fica na origem olhando pela direção (yaw, pitch).
     void update(const ContinentalView& v, filament::Camera& camera, const SunState& sun, float cloudCover, float rainMmH);
+    /// Céu noturno: estrelas e planetas como sprites (nullptr = dia, sem estrelas). Chamado quando o céu é regenerado.
+    void setStars(const SkyAstro* sky, float cloudCover);
+    /// Tamanho da tela e campo de visão vertical (sprites de estrelas com ~1,5 pixel).
+    void setViewport(int width, int height, double fovDeg);
     /// Bloqueia até a fila de chunks esvaziar (ferramentas/testes): devolve false se o tempo-limite estourar.
     bool waitIdle(int maxMilliseconds);
     [[nodiscard]] ContinentalStats stats() const noexcept;

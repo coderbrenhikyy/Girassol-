@@ -251,7 +251,7 @@ public:
             environmentRevision_ = f.stateRevision;
             environmentDirty_ = false;
         }
-        const SunState sun = sunForHour(f.hour, f.dayOfYear, f.latitudeDeg, f.cloudCover);
+        const SunState sun = frameSun(f);
         updateSky(f, sun);
         updateAtmosphere(f, sun);
         const float tsec = std::chrono::duration<float>(std::chrono::steady_clock::now() - t0_).count();
@@ -333,8 +333,9 @@ public:
             contTier_ = nullptr;
         }
         if (contTier_ != v.tier.name) { applyContinentalTier(v.tier); contTier_ = v.tier.name; }
+        cont_->setViewport(width_, height_, 55.0);
         camera_->setProjection(55.0, static_cast<double>(std::max(1, width_)) / std::max(1, height_), 0.2, 600000.0, Camera::Fov::VERTICAL);
-        const SunState sun = sunForHour(f.hour, f.dayOfYear, f.latitudeDeg, f.cloudCover);
+        const SunState sun = frameSun(f);
         updateSky(f, sun);
         updateAtmosphere(f, sun);
         {   // névoa em escala real: visibilidade ~60 km no ar limpo, cai com umidade e chuva; nível do mar relativo à câmera
@@ -990,13 +991,24 @@ private:
         skyKeyHour_ = -100.0f;
     }
     /// Reconstrói céu/IBL quando a hora (≥ 0,2 h) ou a cobertura de nuvens (≥ 0,08) mudam o suficiente.
+    /// Sol/Lua: efemérides reais quando o motor fornece o instante (dia juliano); senão o modelo simples por hora.
+    static SunState frameSun(const FrameData& f) {
+        if (f.julianDay > 0.0) return sunMoonLight(f.julianDay, f.latitudeDeg, f.longitudeDeg, f.cloudCover, f.mirrorNS);
+        return sunForHour(f.hour, f.dayOfYear, f.latitudeDeg, f.cloudCover);
+    }
     void updateSky(const FrameData& f, const SunState& sun) {
         if (!engine_ || !scene_) return;
         if (std::fabs(f.hour - skyKeyHour_) < 0.2f && std::fabs(f.cloudCover - skyKeyCloud_) < 0.08f && skybox_) return;
         skyKeyHour_ = f.hour; skyKeyCloud_ = f.cloudCover;
         Skybox* oldSky = skybox_; IndirectLight* oldIbl = ibl_; Texture* oldTex = skyTex_; Texture* oldIrr = irrTex_;
         const int sz = 128;   // 128² por face: estrelas e disco solar nítidos
-        skyTex_ = makeCube<0>(*engine_, sz, 7, skyCubemap(sz, sun, f.cloudCover, f.humidity, false));
+        // noite: Via Láctea e Nuvens de Magalhães no cubemap; estrelas como sprites no mundo continental (no mundo-ilha,
+        // espalhadas no próprio cubemap)
+        SkyAstro night;
+        const bool isNight = sun.ephemeris && sun.elevation < -0.03f;
+        if (isNight) { night = buildSkyAstro(f.julianDay, f.latitudeDeg, f.longitudeDeg, f.mirrorNS); night.splatPoints = (cont_ == nullptr); }
+        skyTex_ = makeCube<0>(*engine_, sz, 7, skyCubemap(sz, sun, f.cloudCover, f.humidity, false, isNight ? &night : nullptr));
+        if (cont_) cont_->setStars(isNight ? &night : nullptr, f.cloudCover);
         irrTex_ = makeCube<0>(*engine_, 16, 1, skyCubemap(16, sun, f.cloudCover, f.humidity, true));
         if (skyTex_) skybox_ = Skybox::Builder().environment(skyTex_).intensity(30000.0f).build(*engine_);
         if (skyTex_ && irrTex_) ibl_ = IndirectLight::Builder().reflections(skyTex_).irradiance(irrTex_).intensity(30000.0f).build(*engine_);

@@ -9,6 +9,7 @@
 #if defined(GIRASSOL_WITH_FILAMENT)
 #include "graphics_continental.hpp"
 
+#include "girassol/GirassolAstronomy.hpp"
 #include "girassol/GirassolBotanicalSystem.hpp"
 #include "girassol/GirassolJapanWorldScale.hpp"
 #include "girassol/GirassolLocalPhysics.hpp"
@@ -102,14 +103,14 @@ struct Job { std::uint64_t key; japan::LodNode node; int res; std::shared_ptr<co
 struct Built {
     std::uint64_t key; japan::LodNode node; int res;
     std::vector<TVtx> terr; std::vector<WVtx> water;
-    float minY = 0, maxY = 0; bool hasWater = false; double centerDepth = -1;
+    float minY = 0, maxY = 0; bool hasWater = false, sea = false; double centerDepth = -1;
 };
 
 struct Chunk {
     std::uint64_t key = 0; japan::LodNode node; int res = 0;
     VertexBuffer* vb = nullptr; VertexBuffer* wvb = nullptr;
     utils::Entity e{}, we{};
-    float minY = 0, maxY = 0; bool inScene = false; std::uint64_t lastFrame = 0;
+    float minY = 0, maxY = 0; bool inScene = false, sea = false; std::uint64_t lastFrame = 0;
 };
 
 struct InstancedSet {   // um renderable instanciado + textura de dados por instância
@@ -147,6 +148,13 @@ struct ContinentalScene::Impl {
     static constexpr int kBoltMain = 65, kBoltBranch = 28;   // 2⁶ + 1 pontos: deslocamento do ponto médio exato
     Material* matBolt = nullptr; MaterialInstance* miBolt = nullptr; VertexBuffer* boltVb = nullptr; IndexBuffer* boltIb = nullptr;
     utils::Entity bolt{}; bool boltInScene = false;
+    // céu: estrelas/planetas (sprites) e Lua (disco com fase real), numa esfera de 550 km (além do corte da névoa)
+    static constexpr double kSkyR = 550000.0;
+    Material* matStars = nullptr; MaterialInstance* miStars = nullptr; VertexBuffer* starVb = nullptr; IndexBuffer* starIb = nullptr;
+    utils::Entity stars{}; bool starsInScene = false; int starCount = 0;
+    Material* matMoon = nullptr; MaterialInstance* miMoon = nullptr; VertexBuffer* moonVb = nullptr; IndexBuffer* moonIb = nullptr;
+    utils::Entity moon{}; bool moonInScene = false;
+    float pixAngle = 0.0017f;
     double vegOriginX = 1e18, vegOriginY = 1e18, grassOriginX = 1e18, grassOriginY = 1e18;
     int treesPlaced = 0; long long leavesPlaced = 0, leavesIndividualPlaced = 0, bladesPlaced = 0;
     // partículas e nuvens
@@ -312,7 +320,8 @@ struct ContinentalScene::Impl {
             if (ws > h + 0.02) anyWater = true;
             // altura acima da linha d'água mais próxima (mar ou lago): faixa de margem molhada/espraiamento no shader
             const double shoreRef = ws > -1e8 ? ws : (h < 12.0 ? 0.0 : -1e9);
-            v.cust.w = half(static_cast<float>(shoreRef > -1e8 ? std::clamp(h - shoreRef, -4.0, 16.0) : 16.0));
+            const bool lakeShore = shoreRef > 0.5;   // margem de lago (o mar e a maré de tempestade ficam perto de 0)
+            v.cust.w = half(static_cast<float>(shoreRef > -1e8 ? std::clamp(h - shoreRef, -4.0, 16.0) + (lakeShore ? 100.0 : 0.0) : 16.0));
         }
         // saias
         const float skirt = static_cast<float>(sp * 3.0 + 2.0);
@@ -346,7 +355,9 @@ struct ContinentalScene::Impl {
                 WVtx& w = out.water[k];
                 w.pos = {out.terr[k].pos.x, static_cast<float>(depth > 0 ? ws : h - 0.5), out.terr[k].pos.z};
                 w.tan = q[k]; w.uv = out.terr[k].uv;
-                w.cust = half4{half(static_cast<float>(std::min(depth, 60000.0))), half(static_cast<float>(ws)), half(0.0f), half(0.0f)};
+                const bool seaV = ws < 0.5 && depth > 0;
+                if (seaV) out.sea = true;
+                w.cust = half4{half(static_cast<float>(std::min(depth, 60000.0))), half(static_cast<float>(ws)), half(seaV ? 1.0f : 0.0f), half(0.0f)};
                 out.maxY = std::max(out.maxY, static_cast<float>(ws) + 8.0f);
             }
             const std::size_t c = static_cast<std::size_t>(n / 2) * n + static_cast<std::size_t>(n / 2);
@@ -375,7 +386,7 @@ struct ContinentalScene::Impl {
     }
 
     void upload(Built&& b) {
-        Chunk c; c.key = b.key; c.node = b.node; c.res = b.res; c.minY = b.minY; c.maxY = b.maxY;
+        Chunk c; c.key = b.key; c.node = b.node; c.res = b.res; c.minY = b.minY; c.maxY = b.maxY; c.sea = b.sea;
         buildIndexBuffers(b.res);
         auto& rm = engine.getRenderableManager();
         auto& tm = engine.getTransformManager();
@@ -649,6 +660,7 @@ ContinentalScene::ContinentalScene(Engine& engine, Scene& scene, const std::stri
     d.matTerrain = d.load("girassol_ultra_pbr_pom"); d.matLeaves = d.load("girassol_leaves"); d.matWater = d.load("girassol_ocean_lake");
     d.matParticles = d.load("girassol_particles"); d.matClouds = d.load("girassol_volumetric_cloud_tornado");
     d.matBolt = d.load("girassol_lightning");
+    d.matStars = d.load("girassol_stars"); d.matMoon = d.load("girassol_moon");
     if (!d.matTerrain || !d.matLeaves) return;
     const ProcTexture rock = synthesizeSurface(ProcSurface::Rock, 512), bark = synthesizeSurface(ProcSurface::Bark, 256);
     d.rockA = Impl::rgba8(engine, rock.res, rock.albedo, true); d.rockD = Impl::rgba8(engine, rock.res, rock.detail, false);
@@ -688,6 +700,24 @@ ContinentalScene::ContinentalScene(Engine& engine, Scene& scene, const std::stri
         d.initSet(d.rocks[shape][lod], Impl::meshVb(engine, m.vertices, false), d.meshIb(m.indices), static_cast<std::uint32_t>(m.indices.size()), d.matTerrain, lod == 0 ? 1200 : 2400, false, 0);
         d.rocks[shape][lod].mi->setParameter("mode", 2.0f);
     }
+    if (d.matMoon) {   // quadrado unitário (−1..1) com UV 0..1; orientação e tamanho por quadro
+        d.miMoon = d.matMoon->createInstance();
+        struct MV { float3 p; float2 uv; };
+        std::vector<MV> mv{{{-1, -1, 0}, {0, 0}}, {{1, -1, 0}, {1, 0}}, {{-1, 1, 0}, {0, 1}}, {{1, 1, 0}, {1, 1}}};
+        d.moonVb = VertexBuffer::Builder().vertexCount(4).bufferCount(1)
+            .attribute(VertexAttribute::POSITION, 0, VertexBuffer::AttributeType::FLOAT3, 0, sizeof(MV))
+            .attribute(VertexAttribute::UV0, 0, VertexBuffer::AttributeType::FLOAT2, 12, sizeof(MV)).build(engine);
+        d.moonVb->setBufferAt(engine, 0, owned(std::move(mv)));
+        std::vector<std::uint16_t> mi{0, 1, 2, 2, 1, 3};
+        d.moonIb = IndexBuffer::Builder().indexCount(6).bufferType(IndexBuffer::IndexType::USHORT).build(engine);
+        d.moonIb->setBuffer(engine, owned(std::move(mi)));
+        d.moon = utils::EntityManager::get().create();
+        Box big; big.set(float3{-1.0f}, float3{1.0f});
+        RenderableManager::Builder(1).boundingBox(big).geometry(0, RenderableManager::PrimitiveType::TRIANGLES, d.moonVb, d.moonIb, 0, 6)
+            .material(0, d.miMoon).castShadows(false).receiveShadows(false).culling(false).priority(5).build(engine, d.moon);
+        engine.getTransformManager().create(d.moon);
+    }
+    if (d.matStars) d.miStars = d.matStars->createInstance();
     if (d.matBolt) {
         d.miBolt = d.matBolt->createInstance();
         constexpr int nPts = Impl::kBoltMain + Impl::kBoltBranch, nV = nPts * 3;
@@ -780,6 +810,12 @@ ContinentalScene::~ContinentalScene() {
     for (auto& a : d.rocks) for (auto& s : a) killSet(s);
     if (!d.flashLight.isNull()) { d.scene.remove(d.flashLight); d.engine.destroy(d.flashLight); em.destroy(d.flashLight); }
     if (!d.bolt.isNull()) { if (d.boltInScene) d.scene.remove(d.bolt); d.engine.destroy(d.bolt); em.destroy(d.bolt); }
+    if (!d.stars.isNull()) { if (d.starsInScene) d.scene.remove(d.stars); d.engine.destroy(d.stars); em.destroy(d.stars); }
+    if (!d.moon.isNull()) { if (d.moonInScene) d.scene.remove(d.moon); d.engine.destroy(d.moon); em.destroy(d.moon); }
+    for (VertexBuffer* vb : {d.starVb, d.moonVb}) if (vb) d.engine.destroy(vb);
+    for (IndexBuffer* ib : {d.starIb, d.moonIb}) if (ib) d.engine.destroy(ib);
+    for (MaterialInstance* mi : {d.miStars, d.miMoon}) if (mi) d.engine.destroy(mi);
+    for (Material* m : {d.matStars, d.matMoon}) if (m) d.engine.destroy(m);
     if (d.miBolt) d.engine.destroy(d.miBolt);
     if (d.boltVb) d.engine.destroy(d.boltVb);
     if (d.boltIb) d.engine.destroy(d.boltIb);
@@ -797,6 +833,60 @@ ContinentalScene::~ContinentalScene() {
 bool ContinentalScene::ok() const noexcept { return d_->matTerrain && d_->matLeaves && d_->miTerrain; }
 
 ContinentalStats ContinentalScene::stats() const noexcept { return d_->st; }
+
+void ContinentalScene::setViewport(int width, int height, double fovDeg) {
+    (void)width;
+    d_->pixAngle = static_cast<float>(2.0 * std::tan(fovDeg * 0.5 * astro::kDeg) / std::max(1, height));
+}
+
+void ContinentalScene::setStars(const SkyAstro* sky, float cloudCover) {
+    Impl& d = *d_;
+    if (!d.miStars) return;
+    auto& em = utils::EntityManager::get();
+    if (!d.stars.isNull()) {
+        if (d.starsInScene) d.scene.remove(d.stars);
+        d.engine.destroy(d.stars); em.destroy(d.stars); d.stars = {}; d.starsInScene = false;
+    }
+    if (d.starVb) { d.engine.destroy(d.starVb); d.starVb = nullptr; }
+    if (d.starIb) { d.engine.destroy(d.starIb); d.starIb = nullptr; }
+    d.starCount = 0;
+    if (!sky || !sky->valid || sky->points.empty()) return;
+    struct SV { float3 p; float2 uv; float4 col; float2 cust; };
+    std::vector<SV> v; v.reserve(sky->points.size() * 4);
+    std::uint32_t k = 0;
+    for (const SkyPoint& pt : sky->points) {
+        ++k;
+        if (pt.dir.y < -0.03f) continue;
+        // brilho perceptual: cada magnitude vale um fator 1,74 (em vez de 2,512) — a faixa dinâmica do olho/tela
+        const float att = (1.0f - skyCloudDensity(pt.dir, cloudCover)) * pt.fade;
+        const float lum = static_cast<float>(std::pow(10.0, -0.24 * pt.mag)) * att;
+        if (lum < 0.004f) continue;
+        const float scint = 0.15f + 0.85f * (1.0f - std::clamp((pt.altDeg - 5.0f) / 40.0f, 0.0f, 1.0f));
+        std::uint32_t h = k * 2654435761U; h ^= h >> 15; h *= 2246822519U; h ^= h >> 13;
+        const float seed = static_cast<float>(h & 0xFFFFU) / 65535.0f;
+        const float3 p{static_cast<float>(pt.dir.x * Impl::kSkyR), static_cast<float>(pt.dir.y * Impl::kSkyR), static_cast<float>(pt.dir.z * Impl::kSkyR)};
+        const float4 c{pt.r * lum, pt.g * lum, pt.b * lum, 1.0f};
+        for (const float2 uv : {float2{-1, -1}, float2{1, -1}, float2{-1, 1}, float2{1, 1}}) v.push_back(SV{p, uv, c, float2{seed, scint}});
+    }
+    const auto n = static_cast<std::uint32_t>(v.size() / 4);
+    if (n == 0) return;
+    std::vector<std::uint32_t> idx; idx.reserve(static_cast<std::size_t>(n) * 6);
+    for (std::uint32_t i = 0; i < n; ++i) { const std::uint32_t b = i * 4; idx.insert(idx.end(), {b, b + 1, b + 2, b + 2, b + 1, b + 3}); }
+    d.starVb = VertexBuffer::Builder().vertexCount(n * 4).bufferCount(1)
+        .attribute(VertexAttribute::POSITION, 0, VertexBuffer::AttributeType::FLOAT3, offsetof(SV, p), sizeof(SV))
+        .attribute(VertexAttribute::UV0, 0, VertexBuffer::AttributeType::FLOAT2, offsetof(SV, uv), sizeof(SV))
+        .attribute(VertexAttribute::COLOR, 0, VertexBuffer::AttributeType::FLOAT4, offsetof(SV, col), sizeof(SV))
+        .attribute(VertexAttribute::CUSTOM0, 0, VertexBuffer::AttributeType::FLOAT2, offsetof(SV, cust), sizeof(SV)).build(d.engine);
+    d.starVb->setBufferAt(d.engine, 0, owned(std::move(v)));
+    d.starIb = IndexBuffer::Builder().indexCount(n * 6).bufferType(IndexBuffer::IndexType::UINT).build(d.engine);
+    d.starIb->setBuffer(d.engine, owned(std::move(idx)));
+    d.stars = em.create();
+    Box big; big.set(float3{-6.0e5f}, float3{6.0e5f});
+    RenderableManager::Builder(1).boundingBox(big).geometry(0, RenderableManager::PrimitiveType::TRIANGLES, d.starVb, d.starIb, 0, n * 6)
+        .material(0, d.miStars).castShadows(false).receiveShadows(false).culling(false).priority(5).build(d.engine, d.stars);
+    d.scene.addEntity(d.stars); d.starsInScene = true;
+    d.starCount = static_cast<int>(n);
+}
 
 bool ContinentalScene::waitIdle(int maxMs) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -875,6 +965,36 @@ void ContinentalScene::update(const ContinentalView& v, Camera& camera, const Su
             d.miBolt->setParameter("intensity", static_cast<float>(std::min(d.flash.intensity, 2.0)));
             if (!d.boltInScene) { d.scene.addEntity(d.bolt); d.boltInScene = true; }
         } else if (d.boltInScene) { d.scene.remove(d.bolt); d.boltInScene = false; }
+    }
+    // ── Lua: disco no tamanho angular real, quadro (oeste, norte celeste, para o observador)
+    if (d.miMoon && !d.moon.isNull()) {
+        const bool up = sun.ephemeris && sun.moonAltDeg > -1.5f && sun.moonIllum > 0.003f;
+        if (up) {
+            const float3 f = normalize(float3{sun.moonDir.x, sun.moonDir.y, sun.moonDir.z});
+            const astro::V3 ncpV = astro::dirFromHz(0.0, v.latDeg, v.mirrorNS);
+            float3 ncp{static_cast<float>(ncpV.x), static_cast<float>(ncpV.y), static_cast<float>(ncpV.z)};
+            float3 north = ncp - f * dot(ncp, f);
+            north = length(north) > 1e-5f ? normalize(north) : float3{0, 1, 0};
+            const float3 west = v.mirrorNS ? -cross(f, north) : cross(f, north);
+            const float3 toward = -f;
+            const float hs = static_cast<float>(Impl::kSkyR * std::tan(static_cast<double>(sun.moonSemiDeg) * astro::kDeg));
+            const float3 c = f * static_cast<float>(Impl::kSkyR);
+            const mat4f M{float4{west * hs, 0.0f}, float4{north * hs, 0.0f}, float4{toward * hs, 0.0f}, float4{c, 1.0f}};
+            tm.setTransform(tm.getInstance(d.moon), M);
+            const float3 sd{sun.sunDir.x, sun.sunDir.y, sun.sunDir.z};
+            d.miMoon->setParameter("sunLocal", float3{dot(sd, west), dot(sd, north), dot(sd, toward)});
+            const astro::SunLight ext = astro::sunLight(std::max(static_cast<double>(sun.moonAltDeg), 0.0));
+            const float clouds = 1.0f - 0.92f * skyCloudDensity(Vec3f{f.x, f.y, f.z}, cloudCover);
+            const float L = 10000.0f * clouds * std::clamp((sun.moonAltDeg + 1.5f) / 2.0f, 0.0f, 1.0f);
+            d.miMoon->setParameter("tint", float3{ext.r * L, ext.g * L, ext.b * L});
+            d.miMoon->setParameter("earthshine", 0.006f * (1.0f - sun.moonIllum) * (1.0f - sun.moonIllum));
+            if (!d.moonInScene) { d.scene.addEntity(d.moon); d.moonInScene = true; }
+        } else if (d.moonInScene) { d.scene.remove(d.moon); d.moonInScene = false; }
+    }
+    if (d.miStars && d.starsInScene) {
+        d.miStars->setParameter("pixAngle", d.pixAngle);
+        d.miStars->setParameter("timeSec", static_cast<float>(v.timeSec));
+        d.miStars->setParameter("gain", std::clamp((-sun.elevation - 0.02f) / 0.12f, 0.0f, 1.0f));
     }
     // câmera: na origem, olhando pela direção (yaw 0 = norte = −Z)
     const double cp = std::cos(v.pitch), spch = std::sin(v.pitch);
@@ -974,7 +1094,10 @@ void ContinentalScene::update(const ContinentalView& v, Camera& camera, const Su
         if (show) {
             const mat4f M = mat4f::translation(float3{static_cast<float>(c.node.cx - v.camX), static_cast<float>(-v.camZ), static_cast<float>(-(c.node.cy - v.camY))});
             tm.setTransform(tm.getInstance(c.e), M);
-            if (!c.we.isNull()) { tm.setTransform(tm.getInstance(c.we), M); ++waterNodes; }
+            if (!c.we.isNull()) {
+                const mat4f MW = c.sea ? mat4f::translation(float3{static_cast<float>(c.node.cx - v.camX), static_cast<float>(v.tideM - v.camZ), static_cast<float>(-(c.node.cy - v.camY))}) : M;
+                tm.setTransform(tm.getInstance(c.we), MW); ++waterNodes;
+            }
             if (!c.inScene) { d.scene.addEntity(c.e); if (!c.we.isNull()) d.scene.addEntity(c.we); c.inScene = true; }
             c.lastFrame = d.frame;
             tris += static_cast<long long>(c.res) * c.res * 2;
@@ -1001,6 +1124,7 @@ void ContinentalScene::update(const ContinentalView& v, Camera& camera, const Su
     d.miTerrain->setParameter("wetness", std::clamp(rainMmH / 6.0f, 0.0f, 1.0f));
     d.miTerrain->setParameter("timeSec", t);
     d.miTerrain->setParameter("camAlt", static_cast<float>(v.camZ));
+    d.miTerrain->setParameter("tide", static_cast<float>(v.tideM));
     // cáusticas no leito raso: proporcionais ao sol direto (somem com o céu encoberto e à noite)
     d.miTerrain->setParameter("caustics", std::clamp(sun.elevation * 3.0f, 0.0f, 1.0f) * std::clamp(1.0f - cloudCover, 0.0f, 1.0f));
     d.miTerrain->setParameter("wind", float3{0});
@@ -1011,6 +1135,7 @@ void ContinentalScene::update(const ContinentalView& v, Camera& camera, const Su
         d.miWater->setParameter("windSpeed", std::max(windSpeed, 3.0f));
         d.miWater->setParameter("windDir", float2{static_cast<float>(wu), static_cast<float>(wv)});
         d.miWater->setParameter("rain", rainMmH);
+        d.miWater->setParameter("tide", static_cast<float>(v.tideM));
         d.miWater->setParameter("sunDir", normalize(float3{sun.dir.x, sun.dir.y, sun.dir.z}));
     }
     // vórtice mais próximo (tornado ou tromba) para vegetação, partículas e nuvens
@@ -1110,6 +1235,8 @@ void ContinentalScene::update(const ContinentalView& v, Camera& camera, const Su
     d.st.lightning = d.flash.intensity;
     d.st.lightningRatePerMin = d.flash.ratePerMin;
     d.st.lightningCloudToGround = d.flash.cloudToGround && d.flash.intensity > 0.02;
+    d.st.stars = d.starsInScene ? d.starCount : 0;
+    d.st.moonVisible = d.moonInScene;
 }
 
 } // namespace girassol::gfx

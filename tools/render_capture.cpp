@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <string>
 
@@ -49,8 +50,8 @@ static int continental(const std::string& mat, const std::string& prefix) {
         const std::string out = prefix + "_" + name + ".ppm";
         writePpm(out, rgba, w, h);
         if (FILE* js = std::fopen((prefix + "_" + name + ".json").c_str(), "w")) {
-            std::fprintf(js, "{\"nodes\":%d,\"pending\":%d,\"waterNodes\":%d,\"triangles\":%lld,\"trees\":%d,\"leafCards\":%lld,\"leaves\":%lld,\"grass\":%lld,\"debris\":%d,\"rocks\":%d,\"lightning\":%.4f,\"cg\":%d}\n",
-                         st.nodes, st.nodesPending, st.waterNodes, st.triangles, st.trees, st.leafCards, st.leaves, st.grassBlades, st.debris, st.rocks, st.lightning, st.lightningCloudToGround ? 1 : 0);
+            std::fprintf(js, "{\"nodes\":%d,\"pending\":%d,\"waterNodes\":%d,\"triangles\":%lld,\"trees\":%d,\"leafCards\":%lld,\"leaves\":%lld,\"grass\":%lld,\"debris\":%d,\"rocks\":%d,\"lightning\":%.4f,\"cg\":%d,\"stars\":%d,\"moon\":%d}\n",
+                         st.nodes, st.nodesPending, st.waterNodes, st.triangles, st.trees, st.leafCards, st.leaves, st.grassBlades, st.debris, st.rocks, st.lightning, st.lightningCloudToGround ? 1 : 0, st.stars, st.moonVisible ? 1 : 0);
             std::fclose(js);
         }
         std::printf("%-14s nós %d (pend %d, água %d) tri %lld árvores %d raminhos %lld (folhas %lld) grama %lld detritos %d rochas %d raio %.2f%s → %s\n", name.c_str(), st.nodes, st.nodesPending,
@@ -118,6 +119,26 @@ static int continental(const std::string& mat, const std::string& prefix) {
         e.stepWeather(0.01);
         e.setContinentalCamera(800e3 - 4000.0, 220e3, 1200.0, 1.2, 0.18);
         if (!shoot("furacao")) return 4;
+    }
+    {   // noite estrelada no lago, olhando para o sul verdadeiro (Cruzeiro do Sul, Nuvens de Magalhães)
+        toHour(2); e.continentalGoto(5);
+        const std::string jl = e.continentalJson();
+        const double lx = std::stod(jl.substr(jl.find("\"x\":") + 4)), ly = std::stod(jl.substr(jl.find("\"y\":") + 4)), lz = std::stod(jl.substr(jl.find("\"alt\":") + 6));
+        e.setContinentalCamera(lx, ly, lz, 0.0, 0.42);   // yaw 0 = sul verdadeiro (mundo espelhado N–S)
+        if (!shoot("noite")) return 4;
+        // lua cheia: avança o relógio até a Lua cheia alta no céu e aponta a câmera para ela (azimute real)
+        auto num = [](const std::string& js, const char* key) { const auto p = js.find(key); return p == std::string::npos ? -999.0 : std::stod(js.substr(p + std::strlen(key))); };
+        for (int k = 0; k < 24 * 24; ++k) {
+            const std::string jc = e.continentalJson();
+            if (num(jc, "\"iluminada\":") > 0.95 && num(jc, "\"luaAlt\":") > 18.0 && num(jc, "\"solAlt\":") < -12.0) break;
+            e.catchUp(1.0, 1);
+        }
+        const std::string jm = e.continentalJson();
+        const double az = num(jm, "\"luaAz\":"), alt = num(jm, "\"luaAlt\":");
+        std::printf("lua: alt %.1f° az %.1f° iluminada %.2f fase %s\n", alt, az, num(jm, "\"iluminada\":"),
+                    jm.substr(jm.find("\"fase\":\"") + 8, 16).c_str());
+        e.setContinentalCamera(lx, ly, lz, (180.0 - az) * 3.14159265358979 / 180.0, alt * 3.14159265358979 / 180.0 * 0.85);
+        if (!shoot("lua")) return 4;
     }
     e.detachGraphicsSurface();
     return 0;

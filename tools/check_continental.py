@@ -19,7 +19,7 @@ def main(prefix):
     def chk(c, msg):
         nonlocal ok
         print(("OK   " if c else "FALHA"), msg); ok = ok and c
-    st = {n: json.load(open(f"{prefix}_{n}.json")) for n in ["prado", "baia", "tornado", "tromba", "furacao", "lago_cima", "lago", "cordilheira", "relampago"]}
+    st = {n: json.load(open(f"{prefix}_{n}.json")) for n in ["prado", "baia", "tornado", "tromba", "furacao", "lago_cima", "lago", "cordilheira", "relampago", "noite", "lua"]}
     # (c) árvores com galhos e folhas instanciadas + grama
     p = st["prado"]
     chk(p["trees"] > 5 and p["leafCards"] > 1000 and p["leaves"] > 7 * p["leafCards"] * 0.99, f"prado: {p['trees']} árvores, {p['leafCards']} raminhos, {p['leaves']} folhas individuais")
@@ -81,6 +81,15 @@ def main(prefix):
         w2, h2, d2 = load(f"{prefix}_{name}.ppm")
         return sum(sum(px(d2, w2, x, y)) for y in range(0, h2, 6) for x in range(0, w2, 6)) / ((h2 // 6 + 1) * (w2 // 6 + 1) * 3)
     chk(mean("relampago") > mean("tornado") * 1.05, f"o clarão ilumina a cena ({mean('relampago'):.0f} vs {mean('tornado'):.0f})")
+    # céu real: noite sem lua com centenas de estrelas do catálogo; noite de lua cheia com o disco visível e menos estrelas
+    chk(st["noite"]["stars"] > 500, f"noite: {st['noite']['stars']} estrelas e planetas desenhados")
+    chk(st["lua"]["moon"] == 1 and st["lua"]["stars"] < st["noite"]["stars"], f"lua cheia no céu: luar apaga estrelas fracas ({st['lua']['stars']} visíveis)")
+    w, h, d = load(f"{prefix}_noite.ppm")
+    sky = [sum(px(d, w, x, y)) / 3 for y in range(0, h // 3, 4) for x in range(0, w, 4)]
+    chk(sorted(sky)[len(sky) // 2] < 60, f"céu sem lua escuro (mediana {sorted(sky)[len(sky) // 2]:.0f})")
+    w2, h2, d2 = load(f"{prefix}_lua.ppm")
+    sky2 = [sum(px(d2, w2, x, y)) / 3 for y in range(0, h2 // 3, 4) for x in range(0, w2, 4)]
+    chk(sorted(sky2)[len(sky2) // 2] > sorted(sky)[len(sky) // 2], "luar deixa o céu mais claro que a noite sem lua")
     return 0 if ok else 1
 
 if __name__ == "__main__":

@@ -15,7 +15,8 @@ material {
         { type : float, name : windSpeed },
         { type : float2, name : windDir },
         { type : float, name : rain },
-        { type : float3, name : sunDir }       // vetor PARA o sol (espaço do mundo)
+        { type : float3, name : sunDir },      // vetor PARA o sol (espaço do mundo)
+        { type : float, name : tide }          // maré [m]: a superfície do mar sobe/desce (CUSTOM0.z = 1 no mar)
     ],
     variables : [ waveN, custom ],
     quality : high
@@ -36,8 +37,8 @@ vertex {
     }
     void materialVertex(inout MaterialVertexInputs material) {
         vec2 p = mesh_uv0;
-        float depth = mesh_custom0.x;
-        material.custom = mesh_custom0;
+        float depth = max(mesh_custom0.x + materialParams.tide * mesh_custom0.z, 0.0);
+        material.custom = vec4(depth, mesh_custom0.yzw);
         float ws = materialParams.windSpeed;
         vec2 wd = normalize(materialParams.windDir + vec2(1e-4));
         float camDist = length(material.worldPosition.xyz);

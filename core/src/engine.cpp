@@ -1,6 +1,7 @@
 // Projeto Girassol v3.1.0 — engine.cpp
 #include "girassol/detmath.hpp"
 #include "girassol/engine.hpp"
+#include "girassol/GirassolAstronomy.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -458,7 +459,20 @@ void Engine::updateContinentalFrame(gfx::FrameData& frame) {
     frame.humidity = static_cast<float>(std::clamp(satVaporHpaRatio(c.t2, c.td2), 0.0, 1.0));
     double wu = 0, wv = 0, ww = 0; meso_->windAt(cont_.camX, cont_.camY, 10.0, wu, wv, ww);
     frame.windMs = static_cast<float>(std::hypot(wu, wv));
-    frame.latitudeDeg = static_cast<float>(20.0 + 14.4 * cont_.camY / japan::kDomainM);
+    // o continente fica no hemisfério SUL: o eixo +y do mundo aponta para o sul verdadeiro (espelho N–S exato da física
+    // do hemisfério norte em que a geografia e a meteorologia foram construídas) — latitude −20° … −34,4°
+    {
+        const double lat = -(20.0 + 14.4 * cont_.camY / japan::kDomainM);
+        const double lon = kContRefLonDeg + (cont_.camX - japan::kDomainM * 0.5) / (111320.0 * std::cos(lat * astro::kDeg));
+        frame.latitudeDeg = static_cast<float>(lat);
+        frame.longitudeDeg = lon;
+        frame.mirrorNS = true;
+        frame.julianDay = julianDayUTLocked(kContRefLonDeg);
+        const astro::SkyNow sky = astro::skyNow(frame.julianDay, lat, lon);
+        frame.sunElevation = static_cast<float>(std::sin(sky.sun.alt * astro::kDeg));
+        frame.tideM = sky.tideM;
+        cont_.latDeg = lat; cont_.lonDeg = lon; cont_.mirrorNS = true; cont_.tideM = sky.tideM;
+    }
     // física local de 2 km: chuva da mesoescala, insolação, cicatrizes dos tornados
     local_->recenter(cont_.camX, cont_.camY);
     local_->step(dt * 4.0, frame.precipitation, std::clamp(static_cast<double>(frame.sunElevation), 0.0, 1.0) * (1.0 - frame.cloudCover));
@@ -542,13 +556,43 @@ std::string Engine::continentalJson() {
     const gfx::ContinentalTier t = currentTier();
     const meso::CellState c = meso_->sampleAt(cont_.camX, cont_.camY);
     const double raios = meso::lightningAt(meso_->active(), 0.0, cont_.camX, cont_.camY).ratePerMin;   // taxa das tempestades visíveis
+    // céu do lugar e do instante
+    const double latC = -(20.0 + 14.4 * cont_.camY / japan::kDomainM);
+    const double lonC = kContRefLonDeg + (cont_.camX - japan::kDomainM * 0.5) / (111320.0 * std::cos(latC * astro::kDeg));
+    const double jdC = julianDayUTLocked(kContRefLonDeg);
+    const astro::SkyNow sky = astro::skyNow(jdC, latC, lonC);
+    std::ostringstream ceu;
+    ceu.precision(4);
+    ceu << "{\"lat\":" << latC << ",\"lon\":" << lonC << ",\"solAlt\":" << sky.sun.alt << ",\"solAz\":" << sky.sun.az
+        << ",\"luaAlt\":" << sky.moon.alt << ",\"luaAz\":" << sky.moon.az << ",\"fase\":\"" << sky.phase.name << "\",\"iluminada\":" << sky.phase.illuminated
+        << ",\"idade\":" << sky.phase.ageDays << ",\"crescente\":" << (sky.phase.waxing ? "true" : "false") << ",\"limbo\":" << sky.phase.brightLimbDeg
+        << ",\"mare\":" << sky.tideM << ",\"magLimite\":" << sky.limitingMag << ",\"planetas\":[";
+    bool firstP = true;
+    for (const auto& pl : astro::planets(jdC)) {
+        const astro::Hz h = astro::horizontal(pl.eq, jdC, latC, lonC, true);
+        if (h.alt < 0.0 || pl.magnitude > sky.limitingMag) continue;
+        ceu << (firstP ? "" : ",") << "{\"nome\":\"" << pl.name << "\",\"alt\":" << h.alt << ",\"az\":" << h.az << ",\"mag\":" << pl.magnitude << "}";
+        firstP = false;
+    }
+    ceu << "],\"destaques\":[";
+    const struct { const char* nome; double ra, dec; } dest[] = {{"Cruzeiro do Sul", 187.79, -59.7}, {"Três Marias (Órion)", 83.8, -1.2},
+        {"Escorpião (Antares)", 247.35, -26.43}, {"Sírius", 101.29, -16.72}, {"Canopus", 95.99, -52.70}, {"Centro da Via Láctea", 266.40, -28.94},
+        {"Grande Nuvem de Magalhães", 80.9, -69.76}};
+    bool firstD = true;
+    for (const auto& dd : dest) {
+        const astro::Hz h = astro::horizontal(astro::precessFromJ2000(dd.ra, dd.dec, jdC), jdC, latC, lonC, true);
+        if (h.alt < 5.0) continue;
+        ceu << (firstD ? "" : ",") << "{\"nome\":\"" << dd.nome << "\",\"alt\":" << h.alt << ",\"az\":" << h.az << "}";
+        firstD = false;
+    }
+    ceu << "]}";
     std::ostringstream o;
     o.precision(7);
     o << "{\"x\":" << cont_.camX << ",\"y\":" << cont_.camY << ",\"alt\":" << cont_.camZ << ",\"solo\":" << s.elevation
       << ",\"bioma\":\"" << japan::biomeName(s.biome) << "\",\"areaKm2\":" << japan::kTargetLandKm2 << ",\"t2\":" << c.t2 << ",\"cape\":" << c.cape
       << ",\"srh\":" << c.srh << ",\"chuva\":" << meso_->rainAt(cont_.camX, cont_.camY) << ",\"nuvens\":" << meso_->cloudAt(cont_.camX, cont_.camY)
       << ",\"perfil\":\"" << t.name << "\",\"render\":{\"nos\":" << st.nodes << ",\"pendentes\":" << st.nodesPending << ",\"triangulos\":" << st.triangles
-      << ",\"arvores\":" << st.trees << ",\"folhas\":" << st.leaves << ",\"grama\":" << st.grassBlades << ",\"detritos\":" << st.debris << ",\"rochas\":" << st.rocks << "},\"raiosPorMin\":" << raios << ",\"clima\":" << meso_->json(10) << "}";
+      << ",\"arvores\":" << st.trees << ",\"folhas\":" << st.leaves << ",\"grama\":" << st.grassBlades << ",\"detritos\":" << st.debris << ",\"rochas\":" << st.rocks << ",\"estrelas\":" << st.stars << "},\"raiosPorMin\":" << raios << ",\"ceu\":" << ceu.str() << ",\"clima\":" << meso_->json(10) << "}";
     return o.str();
 }
 
@@ -559,10 +603,21 @@ bool Engine::renderGraphicsFrame() {
     return renderBackend_->render(gfxFrameCache_);
 }
 
+double Engine::julianDayUTLocked(double refLonDeg) const noexcept {
+    const double local = astro::julianDay(2026, 1, 1.0) + (world_->cfg.startDayOfYear - 1.0)
+                       + (static_cast<double>(world_->tick()) + std::clamp(carry_, 0.0, 0.999)) / 24.0;
+    return local - refLonDeg / 360.0;
+}
+
 void Engine::fillAtmosphere(gfx::FrameData& frame) {
-    frame.hour = static_cast<float>(world_->hourOfDay());
+    frame.hour = static_cast<float>(world_->hourOfDay() + std::clamp(carry_, 0.0, 0.999));
     frame.dayOfYear = static_cast<float>(world_->dayOfYear());
     frame.latitudeDeg = static_cast<float>(world_->cfg.latitudeDeg);
+    // céu real (Sol, Lua, estrelas, maré) do mundo-ilha
+    frame.longitudeDeg = kIslandLonDeg;
+    frame.mirrorNS = false;
+    frame.julianDay = julianDayUTLocked(kIslandLonDeg);
+    frame.tideM = astro::coastalTideM(frame.julianDay, world_->cfg.latitudeDeg, kIslandLonDeg);
     double cloud = 0, precip = 0;
     for (const auto& c : world_->cells_) { cloud += c.cloudFrac; precip += c.precipMmH; }
     const double n = static_cast<double>(std::max<std::size_t>(1, world_->cells_.size()));

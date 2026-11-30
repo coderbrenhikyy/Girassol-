@@ -31,7 +31,8 @@ material {
         { type : float4, name : vortex },
         { type : float, name : vortexStrength },
         { type : float, name : camAlt },
-        { type : float, name : caustics }      // 0..1: sol direto disponível para as cáusticas
+        { type : float, name : caustics },     // 0..1: sol direto disponível para as cáusticas
+        { type : float, name : tide }          // maré costeira [m] (desloca a faixa molhada só nas margens do mar)
     ],
     variables : [ { name : custom, precision : high } ],
     specularAntiAliasing : true,
@@ -168,6 +169,8 @@ fragment {
         vec4 cu = variable_custom;
         float slope = cu.y * 90.0;
         float hw = cu.w;
+        // terreno: CUSTOM0.w = altura sobre a água; margens de lago chegam com +100 (sem maré); no mar, desconta a maré
+        if (!bark && !boulder) hw = hw > 50.0 ? hw - 100.0 : hw - materialParams.tide;
         vec4 a, d;
         vec2 tuv;
         float cliff = 0.0, puddle = 0.0, shoreWet = 0.0, gravel = 0.0;
