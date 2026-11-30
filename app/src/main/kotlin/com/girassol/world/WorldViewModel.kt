@@ -46,6 +46,7 @@ class WorldViewModel(app: Application) : AndroidViewModel(app) {
     fun togglePause() = SimulationHub.setRunning(!hub.value.running)
     fun toggleAmbient() { _ambientOn.value = !_ambientOn.value; ambient.setOn(_ambientOn.value) }
     fun loadTlv() = SimulationHub.loadTlv()
+    fun continentalGoto(region: Int) = SimulationHub.continentalGoto(region)
     fun toggleVoice() { _voiceOn.value = !_voiceOn.value }
     fun setTimeScale(v: Double) = SimulationHub.setTimeScale(v)
     fun forceEvent(type: Int) = SimulationHub.forceEvent(type, defaultIntensity(type))

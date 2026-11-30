@@ -25,6 +25,7 @@ import androidx.annotation.RequiresApi
 import android.view.Display
 import com.girassol.world.CidadaoDetalhe
 import com.girassol.world.CognicaoState
+import com.girassol.world.ContinentalState
 import com.girassol.world.GraficosState
 import com.girassol.world.MicroscopioState
 import com.girassol.world.ObservadorState
@@ -85,6 +86,9 @@ data class HubState(
     /** Relatório do último crash (Kotlin) para exibição ao usuário. */
     val crashReport: String? = null,
     val starting: Boolean = true,
+    /** Mundo continental (tamanho do Japão): câmera, bioma, clima, eventos severos, estatísticas do render. */
+    val continental: ContinentalState? = null,
+    val gpuRenderer: String = "",
     /** Resultado da última gravação/restauração do checkpoint TLV, para a UI. */
     val tlvMessage: String? = null,
 )
@@ -160,6 +164,9 @@ object SimulationHub {
                     val llm = runCatching { w.autoloadModel(models.absolutePath, profile.bigCores.coerceIn(1, 4)) }.getOrNull()
                     _state.value = _state.value.copy(llmStatus = llm ?: "")
                     w.setTimeScale(_state.value.timeScale)
+                    val gpu = runCatching { queryGlRenderer() }.getOrDefault("")
+                    if (gpu.isNotEmpty()) w.setGpuRenderer(gpu)
+                    _state.value = _state.value.copy(gpuRenderer = gpu)
                     world = w
                     _state.value = _state.value.copy(plan = plan, starting = false)
                 }
@@ -261,6 +268,9 @@ object SimulationHub {
         val micro = if (panel == MundoPanel.LABORATORIO && s.microscope != null && s.microscopeRunning)
             w.microscopeStep(dt.coerceIn(0.0, 1.0))?.let { runCatching { MicroscopioState.parse(it) }.getOrNull() } else null
 
+        // 6) mundo continental (painel Visão): estado a cada 4 quadros (~1 s)
+        val cont = if (panel == MundoPanel.VISAO && n % 4L == 0L) w.continentalJson()?.let { runCatching { ContinentalState.parse(it) }.getOrNull() } else null
+
         val cur = _state.value   // mudanças de UI feitas durante o quadro (painel, vigília) prevalecem
         _state.value = cur.copy(
             world = parsed ?: cur.world, lastTicks = ticks, layers = layers ?: cur.layers,
@@ -268,6 +278,7 @@ object SimulationHub {
             observer = obs ?: cur.observer, omega = omega ?: cur.omega, cognition = cognition ?: cur.cognition,
             pose = pose ?: cur.pose, microscope = micro ?: cur.microscope,
             vigil = obs?.readOnly ?: cur.vigil,
+            continental = cont ?: cur.continental,
         )
         if (parsed != null && ticks > 0) onNewLine?.invoke(w, parsed)
     }
@@ -392,6 +403,34 @@ object SimulationHub {
                 _state.value = _state.value.copy(tlvBytes = w.tlvSize(), tlvMessage = if (ok) "Checkpoint gravado em girassol.tlv." else "Falha ao gravar o checkpoint.")
             }
         }
+    }
+
+    /** Leva a câmera do mundo continental a uma região (0 cordilheira … 6 evento ativo). */
+    fun continentalGoto(region: Int) {
+        scope.launch { lock.withLock { world?.continentalGoto(region) } }
+    }
+
+    /** GL_RENDERER via um contexto EGL invisível (1×1 pbuffer): ajusta o perfil 4/8/12 GB à GPU real. */
+    private fun queryGlRenderer(): String {
+        val dpy = android.opengl.EGL14.eglGetDisplay(android.opengl.EGL14.EGL_DEFAULT_DISPLAY)
+        if (dpy == android.opengl.EGL14.EGL_NO_DISPLAY) return ""
+        val ver = IntArray(2)
+        if (!android.opengl.EGL14.eglInitialize(dpy, ver, 0, ver, 1)) return ""
+        try {
+            val attrs = intArrayOf(android.opengl.EGL14.EGL_RENDERABLE_TYPE, 0x40 /* EGL_OPENGL_ES3_BIT */, android.opengl.EGL14.EGL_SURFACE_TYPE, android.opengl.EGL14.EGL_PBUFFER_BIT, android.opengl.EGL14.EGL_NONE)
+            val cfgs = arrayOfNulls<android.opengl.EGLConfig>(1); val num = IntArray(1)
+            if (!android.opengl.EGL14.eglChooseConfig(dpy, attrs, 0, cfgs, 0, 1, num, 0) || num[0] == 0) return ""
+            val ctx = android.opengl.EGL14.eglCreateContext(dpy, cfgs[0], android.opengl.EGL14.EGL_NO_CONTEXT, intArrayOf(android.opengl.EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, android.opengl.EGL14.EGL_NONE), 0)
+            val surf = android.opengl.EGL14.eglCreatePbufferSurface(dpy, cfgs[0], intArrayOf(android.opengl.EGL14.EGL_WIDTH, 1, android.opengl.EGL14.EGL_HEIGHT, 1, android.opengl.EGL14.EGL_NONE), 0)
+            try {
+                if (!android.opengl.EGL14.eglMakeCurrent(dpy, surf, surf, ctx)) return ""
+                return android.opengl.GLES20.glGetString(android.opengl.GLES20.GL_RENDERER) ?: ""
+            } finally {
+                android.opengl.EGL14.eglMakeCurrent(dpy, android.opengl.EGL14.EGL_NO_SURFACE, android.opengl.EGL14.EGL_NO_SURFACE, android.opengl.EGL14.EGL_NO_CONTEXT)
+                android.opengl.EGL14.eglDestroySurface(dpy, surf)
+                android.opengl.EGL14.eglDestroyContext(dpy, ctx)
+            }
+        } finally { android.opengl.EGL14.eglTerminate(dpy) }
     }
 
     /** Restaura o checkpoint binário (girassol.tlv). Carga inválida não altera o mundo (garantia do núcleo). */

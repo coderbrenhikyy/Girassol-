@@ -82,6 +82,16 @@ public final class HubStressTest {
         run("4GB", 4, 4, false, frames, rnd, dir);
         run("8GB", 8, 4, false, frames, rnd, dir);
         run("12GB", 12, 4, false, frames, rnd, dir);
+        // mundo continental pela ponte JNI: JSON coerente, navegação para as 6 regiões, GPU de entrada limita o perfil
+        long hc = NativeBridge.nativeCreate(9, 12L << 30, 7L << 30, 4, 1.0, false);
+        String cj = NativeBridge.nativeContinentalJson(hc);
+        check(balanced(cj) && cj.contains("\"areaKm2\":378000") && cj.contains("\"perfil\":\"12 GB+\""), "continental: JSON e perfil 12 GB+");
+        for (int r = 0; r <= 5; r++) check(NativeBridge.nativeContinentalGoto(hc, r), "continental: ir à região " + r);
+        NativeBridge.nativeSetGpuRenderer(hc, "Adreno (TM) 619");
+        check(NativeBridge.nativeContinentalJson(hc).contains("\"perfil\":\"4 GB\""), "continental: Adreno 619 rebaixa para o perfil 4 GB");
+        NativeBridge.nativeSetGpuRenderer(hc, null);
+        check(!NativeBridge.nativeContinentalGoto(hc, 99), "continental: região inválida recusada");
+        NativeBridge.nativeDestroy(hc);
         System.out.println("HubStressTest: " + checks + " verificacoes, " + fails + " falhas");
         System.exit(fails == 0 ? 0 : 1);
     }

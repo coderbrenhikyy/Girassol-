@@ -275,6 +275,7 @@ private fun LazyListScope.worldTab(
         }
         else -> Unit
     }
+    continentalSection(hub, vm)
     item {
         Section("Mapa 2D do mundo") {
             val l = hub.layers
@@ -373,6 +374,45 @@ internal fun WorldMap(w: WorldState, l: MapLayers, obs: ObservadorState?, onTap:
             if (z.alerta != "nenhum") drawCircle(Color(0xFFFF6B5E), cs * 0.4f, Offset((z.x + 0.5f) * cs, (z.y + 0.5f) * cs), style = Stroke(1.5f))
         }
         drawObserver(obs, cs)
+    }
+}
+
+// ---------------------------------------------------------------- Mundo continental
+private fun LazyListScope.continentalSection(hub: HubState, vm: WorldViewModel) {
+    item {
+        val c = hub.continental
+        Section("Mundo continental · 1.600 × 1.600 km") {
+            Line("Ilha do tamanho do Japão (${if (c != null) String.format(Locale.ROOT, "%,.0f", c.areaKm2).replace(',', '.') else "378.000"} km²) em oceano contínuo. Viaje pelas regiões:", Oled.Muted)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(com.girassol.world.RegiaoContinental.nomes.size) { i -> Chip(com.girassol.world.RegiaoContinental.nomes[i]) { vm.continentalGoto(i) } }
+            }
+            if (c == null) Line("Gerando a geografia continental…", Oled.Muted)
+            else {
+                Line("${c.bioma} · (${f(c.xKm, 1)}, ${f(c.yKm, 1)}) km · altitude ${f(c.altM, 0)} m · solo ${f(c.soloM, 0)} m")
+                Line("${f(c.t2, 1)} °C · CAPE ${f(c.cape, 0)} J/kg · SRH ${f(c.srh, 0)} m²/s² · chuva ${f(c.chuva, 1)} mm/h · nuvens ${f(100 * c.nuvens, 0)}%", Oled.Muted)
+                Line("Perfil ${c.perfil}${if (hub.gpuRenderer.isNotEmpty()) " · ${hub.gpuRenderer.take(40)}" else ""} · ${c.nos} nós (${c.triangulos / 1000} mil triângulos) · ${c.arvores} árvores · ${c.folhas / 1000} mil folhas · ${c.grama / 1000} mil lâminas de grama", Oled.Muted)
+            }
+        }
+    }
+    item {
+        val c = hub.continental
+        Section("Eventos severos (mesoescala)") {
+            if (c == null) Line("aguardando a meteorologia…", Oled.Muted)
+            else {
+                Line("Dia ${c.dia} · tornados ${c.tornados} · trombas d'água ${c.trombas} · furacões ${c.furacoes} · landfalls ${c.landfalls}", Oled.Sun)
+                if (c.ativos.isEmpty()) Line("Nenhum evento severo ativo agora.", Oled.Muted)
+                c.ativos.forEach { e ->
+                    val extra = when {
+                        e.tipo.startsWith("Furac") -> " · raio ${f(e.raioKm, 0)} km · olho ${f(e.olhoKm, 0)} km · ${f(e.pressaoHpa, 0)} hPa" + (if (e.mareM > 0) " · maré +${f(e.mareM, 1)} m · ondas ${f(e.ondasM, 1)} m" else "")
+                        e.tipo.startsWith("Tromba") -> " · colar de spray ${f(e.sprayM, 0)} m" + (if (e.tornadica) " · tornádica" else "")
+                        else -> " · CAPE ${f(e.cape, 0)} · SRH ${f(e.srh, 0)}" + (if (e.landfall) " · veio do mar" else "")
+                    }
+                    Line("• ${e.tipo} ${e.escala} · ${f(e.kmh, 0)} km/h$extra", Oled.Ember)
+                }
+                if (c.ativos.isNotEmpty()) Chip("Ir até o evento") { vm.continentalGoto(6) }
+                c.historico.takeLast(5).reversed().forEach { e -> Line("◦ ${e.tipo} ${e.escala} · ${f(e.kmh, 0)} km/h", Oled.Muted) }
+            }
+        }
     }
 }
 

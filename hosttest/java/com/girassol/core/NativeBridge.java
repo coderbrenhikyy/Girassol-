@@ -48,5 +48,9 @@ public final class NativeBridge {
     public static native String nativeMbv1EvaluateSequential(long handle, String id, String parentId, int generation, int rank, long sizeBytes, byte[] probes, double klMean, double p95LatencyMs, double energyJPerToken, double thermalHeadroomC);
     public static native String nativeAutoloadModel(long handle, String modelsDir, int nThreads);
     public static native String nativeBuildInfo();
+    public static native boolean nativeContinentalGoto(long handle, int region);
+    public static native String nativeContinentalJson(long handle);
+    public static native void nativeSetGpuRenderer(long handle, String renderer);
+    public static native void nativeSetContinental(long handle, boolean on);
     public static native String nativePlanTier(long totalRamBytes, long availRamBytes, int bigCores, double perfFactor, boolean lowMemory);
 }

@@ -77,6 +77,11 @@ object NativeBridge {
     @JvmStatic external fun nativeGiraOsCodecEncode(root: String, source: String, destination: String, format: Int): Boolean
     @JvmStatic external fun nativeGiraOsCodecDecode(root: String, source: String, destination: String): Boolean
     @JvmStatic external fun nativeGiraOsCodecInspect(root: String, path: String): String?
+    // Mundo continental (tamanho do Japão)
+    @JvmStatic external fun nativeContinentalGoto(handle: Long, region: Int): Boolean
+    @JvmStatic external fun nativeContinentalJson(handle: Long): String?
+    @JvmStatic external fun nativeSetGpuRenderer(handle: Long, renderer: String?)
+    @JvmStatic external fun nativeSetContinental(handle: Long, on: Boolean)
     @JvmStatic external fun nativeGiraOsTrigger(root: String, memoryPressure: Double, thermalCelsius: Double, stateCorrupt: Boolean, moduleFailure: Boolean): String?
 }
 
@@ -172,6 +177,9 @@ class NativeWorld(seed: Long, profile: DeviceProfile) : AutoCloseable {
     fun tlvSave(path: String): Boolean = withHandle(false) { NativeBridge.nativeTlvSave(it, path) }
     fun tlvLoad(path: String): Boolean = withHandle(false) { NativeBridge.nativeTlvLoad(it, path) }
     fun tlvSize(): Int = withHandle(0) { NativeBridge.nativeTlvSize(it) }
+    fun continentalGoto(region: Int): Boolean = withHandle(false) { NativeBridge.nativeContinentalGoto(it, region) }
+    fun continentalJson(): String? = withHandle(null) { NativeBridge.nativeContinentalJson(it) }
+    fun setGpuRenderer(r: String) = withHandle(Unit) { NativeBridge.nativeSetGpuRenderer(it, r) }
 
     @Synchronized override fun close() {
         val h = handle

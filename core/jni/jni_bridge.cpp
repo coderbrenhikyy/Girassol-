@@ -781,4 +781,27 @@ JNIEXPORT void JNICALL Java_com_girassol_core_NativeBridge_nativeGraphicsOrbit(J
 }
 
 
+// ───── Mundo continental (tamanho do Japão)
+JNIEXPORT jboolean JNICALL Java_com_girassol_core_NativeBridge_nativeContinentalGoto(JNIEnv* env, jclass, jlong h, jint region) {
+    return guarded(env, jboolean{JNI_FALSE}, [&]() -> jboolean { auto e = require(env, h); return (e && e->continentalGoto(static_cast<int>(region))) ? JNI_TRUE : JNI_FALSE; });
+}
+
+JNIEXPORT jstring JNICALL Java_com_girassol_core_NativeBridge_nativeContinentalJson(JNIEnv* env, jclass, jlong h) {
+    return jsonCall(env, h, [](Engine& e) { return e.continentalJson(); });
+}
+
+JNIEXPORT void JNICALL Java_com_girassol_core_NativeBridge_nativeSetGpuRenderer(JNIEnv* env, jclass, jlong h, jstring renderer) {
+    guarded(env, 0, [&] {
+        auto e = require(env, h);
+        if (!e || !renderer) return 0;
+        JStr r(env, renderer);
+        if (r.ok()) e->setGpuRenderer(r.str());
+        return 0;
+    });
+}
+
+JNIEXPORT void JNICALL Java_com_girassol_core_NativeBridge_nativeSetContinental(JNIEnv* env, jclass, jlong h, jboolean on) {
+    guarded(env, 0, [&] { auto e = require(env, h); if (e) e->setContinental(on == JNI_TRUE); return 0; });
+}
+
 } // extern "C"
